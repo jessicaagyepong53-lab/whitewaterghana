@@ -7,6 +7,7 @@ const path = require('path');
 const crypto = require('crypto');
 
 const bcrypt = require('bcryptjs');
+const nodemailer = require('nodemailer');
 
 const cookieParser = require('cookie-parser');
 
@@ -162,17 +163,17 @@ const RESOURCE_RULES = {
 
   customers: ['ceo', 'manager', 'supervisor', 'staff'],
 
-  vendors: ['ceo', 'manager', 'supervisor'],
+  vendors: ['ceo', 'manager', 'supervisor', 'staff'],
 
-  inventory: ['ceo', 'manager', 'supervisor'],
+  inventory: ['ceo', 'manager', 'supervisor', 'staff'],
 
-  machines: ['ceo', 'manager', 'supervisor'],
+  machines: ['ceo', 'manager', 'supervisor', 'staff'],
 
   production: ['ceo', 'manager'],
 
-  sales: ['ceo', 'manager', 'supervisor'],
+  sales: ['ceo', 'manager', 'supervisor', 'staff'],
 
-  invoices: ['ceo', 'manager', 'supervisor'],
+  invoices: ['ceo', 'manager', 'supervisor', 'staff'],
 
   accounting: ['ceo', 'manager'],
 
@@ -184,7 +185,7 @@ const RESOURCE_RULES = {
 
   dashboard: ['ceo', 'manager'],
 
-  purchaseOrders: ['ceo', 'manager', 'supervisor'],
+  purchaseOrders: ['ceo', 'manager', 'supervisor', 'staff'],
 
 };
 
@@ -2352,101 +2353,172 @@ app.get('/api/auth/reset-password', (_req, res) => { res.json({ message: 'Use PO
 
 
 
-app.post('/api/auth/register', async (req, res, next) => {
+/* ── Sign-up PIN ─────────────────────────────────────────────────────────────
+   A supervisor or staff member cannot create an account on their own. Signing up
+   emails a one-time PIN to the COMPANY email (SIGNUP_PIN_EMAIL, or the GMAIL_USER
+   mailbox that already sends the reports). The person has to get that PIN from a
+   Manager or the CEO and enter it. Until then no account exists.
+   The PIN is random, lasts 15 minutes, allows 5 tries and is stored hashed. */
+const SIGNUP_PENDING_KEY = 'ww_pending_signups_v1';
+const SIGNUP_PIN_TTL_MS = 15 * 60 * 1000;
+const SIGNUP_PIN_MAX_TRIES = 5;
+const SIGNUP_PIN_RESEND_MS = 60 * 1000;
+const SIGNUP_PIN_MAX_PER_HOUR = 5;
 
+function signupSlot(email) {
+  return crypto.createHash('sha256').update(String(email)).digest('hex').slice(0, 32);
+}
+function hashSignupPin(pin, salt) {
+  return crypto.createHash('sha256').update(`${salt}:${pin}`).digest('hex');
+}
+async function readPendingSignup(email) {
+  const doc = await AppData.findOne({ key: SIGNUP_PENDING_KEY }).lean();
+  return (doc && doc.data && doc.data[signupSlot(email)]) || null;
+}
+async function savePendingSignup(email, entry) {
+  await AppData.updateOne({ key: SIGNUP_PENDING_KEY }, { $set: { [`data.${signupSlot(email)}`]: entry } }, { upsert: true });
+}
+async function clearPendingSignup(email) {
+  await AppData.updateOne({ key: SIGNUP_PENDING_KEY }, { $unset: { [`data.${signupSlot(email)}`]: '' } });
+}
+async function sendSignupPinEmail({ name, email, role, pin }) {
+  const gmailUser = process.env.GMAIL_USER;
+  const gmailAppPassword = process.env.GMAIL_APP_PASSWORD;
+  const to = String(process.env.SIGNUP_PIN_EMAIL || gmailUser || '').trim();
+  if (!gmailUser || !gmailAppPassword || !to) {
+    throw createError(503, 'Sign-up is not available right now. Please contact a Manager or the CEO.');
+  }
+  const cleanName = String(name).replace(/[\r\n]+/g, ' ').slice(0, 80);
+  const transport = nodemailer.createTransport({ service: 'gmail', auth: { user: gmailUser, pass: gmailAppPassword } });
   try {
+    await transport.sendMail({
+      from: `"White Water Wells Sign-up" <${gmailUser}>`,
+      to,
+      subject: `Sign-up PIN: ${cleanName} (${String(role).toUpperCase()})`,
+      text: [
+        'Someone is trying to create an account on the White Water Wells system.',
+        '',
+        `Name:  ${cleanName}`,
+        `Email: ${email}`,
+        `Role:  ${String(role).toUpperCase()}`,
+        '',
+        `PIN: ${pin}`,
+        '',
+        'The PIN works for 15 minutes. Only give it to this person if you approve the new account.',
+        'If you do not recognise this request, ignore this email: no account is created without the PIN.',
+      ].join('\n'),
+    });
+  } catch (_mailErr) {
+    throw createError(503, 'We could not send the PIN. Please try again, or contact a Manager or the CEO.');
+  }
+}
 
+app.post('/api/auth/register', async (req, res, next) => {
+  try {
     requireFields(req.body, ['name', 'email', 'password', 'role']);
-
     const email = String(req.body.email).trim().toLowerCase();
-
     const name = String(req.body.name).trim();
-
     const password = String(req.body.password);
-
     const selectedRole = String(req.body.role).trim().toLowerCase();
-
-
-
+    if (name.length > 80) throw createError(400, 'Name is too long');
     if (password.length < 6) throw createError(400, 'Password must be at least 6 characters');
-
-
-
     const validRoles = ['ceo', 'manager', 'supervisor', 'staff'];
-
     if (!validRoles.includes(selectedRole)) throw createError(400, 'Please select a valid role');
     // CEO and Manager accounts are never self-created: a CEO or Manager adds them from the User Management page.
     if (selectedRole === 'ceo' || selectedRole === 'manager') throw createError(403, 'Manager and CEO accounts can only be created by a CEO or Manager from the User Management page.');
-
-
-
     const authorized = AUTHORIZED_EMAILS[email];
-
     if (!authorized) throw createError(403, 'This email is not authorized. Contact your administrator.');
-
-
-
     if (authorized.role !== selectedRole) {
-
       const expected = authorized.role.toUpperCase();
-
       const chosen = selectedRole.toUpperCase();
-
       throw createError(403, `This email is registered as ${expected}, not ${chosen}. Please select the correct role.`);
-
     }
-
-
-
     const existing = await User.findOne({ email });
-
     if (existing) throw createError(409, 'An account with this email already exists. Please sign in.');
 
+    const now = Date.now();
+    const previous = await readPendingSignup(email);
+    const recentSends = Array.isArray(previous && previous.sends) ? previous.sends.filter((t) => now - Number(t) < 60 * 60 * 1000) : [];
+    if (previous && now - Number(previous.sentAt || 0) < SIGNUP_PIN_RESEND_MS) {
+      const wait = Math.ceil((SIGNUP_PIN_RESEND_MS - (now - Number(previous.sentAt))) / 1000);
+      throw createError(429, `A PIN was just sent. Please wait ${wait} seconds before asking for another.`);
+    }
+    if (recentSends.length >= SIGNUP_PIN_MAX_PER_HOUR) {
+      throw createError(429, 'Too many PIN requests. Please try again in an hour, or contact a Manager or the CEO.');
+    }
 
-
-    const user = await User.create({
-
-      name, email,
-
-      password_hash: bcrypt.hashSync(password, 10),
-
-      role: authorized.role,
-  can_edit_delete: defaultCanEditDeleteForRole(authorized.role),
-
-      status: 'Active',
-
+    const pin = String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+    const salt = crypto.randomBytes(8).toString('hex');
+    await sendSignupPinEmail({ name, email, role: authorized.role, pin });
+    await savePendingSignup(email, {
+      name, email, role: authorized.role,
+      passwordHash: bcrypt.hashSync(password, 10),
+      salt, pinHash: hashSignupPin(pin, salt),
+      expiresAt: now + SIGNUP_PIN_TTL_MS, tries: 0, sentAt: now, sends: [...recentSends, now],
     });
-
-
-
-    const token = crypto.randomUUID();
-
-    const expiresAt = new Date(Date.now() + SESSION_AGE_MS).toISOString();
-
-    await Session.create({ token, user_id: user._id, expires_at: expiresAt });
-
-
-
-    res.cookie(SESSION_COOKIE, token, cookieOpts(SESSION_AGE_MS));
-
-    res.status(201).json({
-
-      token,
-      user: { id: user._id, name, email, role: authorized.role, status: 'Active', canEditDelete: resolveCanEditDelete(user) },
-
+    res.status(202).json({
+      pinRequired: true,
+      email,
+      expiresInMinutes: Math.round(SIGNUP_PIN_TTL_MS / 60000),
+      message: 'A 6-digit PIN was sent to the company email. Ask a Manager or the CEO for it, then enter it here. It works for 15 minutes.',
     });
-
   } catch (error) {
-
-    if (error.code === 11000) { next(createError(409, 'An account with this email already exists. Please sign in.')); return; }
-
     next(error);
-
   }
-
 });
 
+app.post('/api/auth/register/verify', async (req, res, next) => {
+  try {
+    requireFields(req.body, ['email', 'pin']);
+    const email = String(req.body.email).trim().toLowerCase();
+    const pin = String(req.body.pin).replace(/\s+/g, '');
+    if (!/^\d{6}$/.test(pin)) throw createError(400, 'Enter the 6-digit PIN.');
+    const entry = await readPendingSignup(email);
+    if (!entry) throw createError(400, 'No sign-up is waiting for this email. Please fill in the sign-up form again.');
+    if (Date.now() > Number(entry.expiresAt)) {
+      await clearPendingSignup(email);
+      throw createError(410, 'This PIN has expired. Please sign up again to get a new one.');
+    }
+    const expected = Buffer.from(String(entry.pinHash), 'hex');
+    const given = Buffer.from(hashSignupPin(pin, entry.salt), 'hex');
+    const matches = expected.length === given.length && crypto.timingSafeEqual(expected, given);
+    if (!matches) {
+      const tries = Number(entry.tries || 0) + 1;
+      if (tries >= SIGNUP_PIN_MAX_TRIES) {
+        await clearPendingSignup(email);
+        throw createError(429, 'Too many wrong PINs. Please sign up again to get a new one.');
+      }
+      await savePendingSignup(email, { ...entry, tries });
+      throw createError(400, `Wrong PIN. ${SIGNUP_PIN_MAX_TRIES - tries} attempt(s) left.`);
+    }
 
+    // The PIN is right: now (and only now) the account is created.
+    const authorized = AUTHORIZED_EMAILS[email];
+    if (!authorized || authorized.role !== entry.role) throw createError(403, 'This email is not authorized. Contact your administrator.');
+    const existing = await User.findOne({ email });
+    if (existing) { await clearPendingSignup(email); throw createError(409, 'An account with this email already exists. Please sign in.'); }
+    const user = await User.create({
+      name: entry.name, email,
+      password_hash: entry.passwordHash,
+      role: entry.role,
+      can_edit_delete: defaultCanEditDeleteForRole(entry.role),
+      status: 'Active',
+    });
+    await clearPendingSignup(email);
+    const token = crypto.randomUUID();
+    const expiresAt = new Date(Date.now() + SESSION_AGE_MS).toISOString();
+    await Session.create({ token, user_id: user._id, expires_at: expiresAt });
+    res.cookie(SESSION_COOKIE, token, cookieOpts(SESSION_AGE_MS));
+    await logSecurityEvent({ userName: entry.name, userRole: entry.role, event: 'created their account (PIN confirmed)', subject: String(user._id) });
+    res.status(201).json({
+      token,
+      user: { id: user._id, name: entry.name, email, role: entry.role, status: 'Active', canEditDelete: resolveCanEditDelete(user) },
+    });
+  } catch (error) {
+    if (error.code === 11000) { next(createError(409, 'An account with this email already exists. Please sign in.')); return; }
+    next(error);
+  }
+});
 
 app.post('/api/auth/login', async (req, res, next) => {
 
@@ -3532,6 +3604,23 @@ async function ensureMonthExists(month) {
   return { changed: changedKeys.length > 0, keys: changedKeys };
 }
 
+// One-time safety: an earlier update granted edit/delete rights to every supervisor and staff account.
+// If that update ever ran, take the rights back from exactly the accounts it touched (they are marked
+// "System (default rights)"). Rights the CEO or a manager gave by hand are left alone.
+async function undoDefaultRightsGrantOnce() {
+  const grantMarker = 'grant-edit-delete-to-supervisors-and-staff-v1';
+  const undoMarker = 'undo-grant-edit-delete-v1';
+  const doc = await AppData.findOne({ key: 'ww_migrations_v1' }).lean();
+  const done = Array.isArray(doc && doc.data) ? doc.data : [];
+  if (!done.includes(grantMarker) || done.includes(undoMarker)) return { ran: false };
+  const result = await User.updateMany(
+    { role: { $in: ['supervisor', 'staff'] }, rights_updated_by: 'System (default rights)' },
+    { $set: { can_edit_delete: false, rights_updated_by: null, rights_updated_at: null } },
+  );
+  await AppData.updateOne({ key: 'ww_migrations_v1' }, { $set: { key: 'ww_migrations_v1', data: [...done, undoMarker] } }, { upsert: true });
+  return { ran: true, updated: (result && (result.modifiedCount ?? result.nModified)) || 0 };
+}
+
 // Automatic new month: called on server start, hourly, and on every
 // /api/months request, so the first visit in a new month always finds it ready.
 async function ensureCurrentMonthShared() {
@@ -3605,6 +3694,8 @@ function collectSuggestionLists(docs) {
 }
 
 let suggestionCache = { at: 0, value: null };
+// Live currency rates for the Multi-Currency tab (Accounting page)
+require('./server/fx-rates').mountFxRoutes(app, { ensureAuthenticated });
 app.get('/api/suggestions', ensureAuthenticated, async (req, res, next) => {
   try {
     if (suggestionCache.value && Date.now() - suggestionCache.at < 10000) return res.json(suggestionCache.value);
@@ -3716,11 +3807,28 @@ app.post('/api/months/:month/reopen', ensureAuthenticated, async (req, res, next
   } catch (error) { next(error); }
 });
 
+// Management-only data: accounting, production, budgets and the record vault belong to the CEO and
+// managers. The page menus already hide these, but the server must refuse them too, otherwise any
+// signed-in person could read or change them by calling the data API directly.
+// (Set ENFORCE_DATA_KEY_ROLES=false in the server settings to switch this check off.)
+const MANAGEMENT_ONLY_DATA_KEYS = new Set([
+  'ww_accounting_data_v2', 'ww_tax_records',
+  'ww_production_batches', 'ww_daily_production', 'ww_bom_data',
+  'ww_cost_centre_budgets', 'ww_record_vault',
+]);
+const ENFORCE_DATA_KEY_ROLES = String(process.env.ENFORCE_DATA_KEY_ROLES || 'true').toLowerCase() !== 'false';
+function canAccessDataKey(user, key) {
+  if (!ENFORCE_DATA_KEY_ROLES || !MANAGEMENT_ONLY_DATA_KEYS.has(String(key))) return true;
+  const email = String((user && user.email) || '').toLowerCase();
+  const roles = [String((user && user.role) || '').toLowerCase(), ...(SPECIAL_ACCESS_OVERRIDES[email] || [])];
+  return roles.includes('ceo') || roles.includes('manager');
+}
+
 app.get('/api/app-data-bulk', ensureAuthenticated, async (req, res, next) => {
 
   try {
 
-    const keys = (req.query.keys || '').split(',').filter(k => isAllowedDataKey(k));
+    const keys = (req.query.keys || '').split(',').filter(k => isAllowedDataKey(k) && canAccessDataKey(req.user, k));
 
     if (!keys.length) return res.json({ items: [] });
 
@@ -3793,6 +3901,7 @@ app.get('/api/app-data/:key', ensureAuthenticated, async (req, res, next) => {
     const key = req.params.key;
 
     if (!isAllowedDataKey(key)) return res.status(400).json({ message: 'Invalid key' });
+    if (!canAccessDataKey(req.user, key)) return res.status(403).json({ message: 'You do not have access to this data' });
 
     const doc = await AppData.findOne({ key }).lean();
 
@@ -3854,6 +3963,7 @@ app.put('/api/app-data/:key', ensureAuthenticated, async (req, res, next) => {
       : null;
 
     if (!isAllowedDataKey(key)) return res.status(400).json({ message: 'Invalid key' });
+    if (!canAccessDataKey(req.user, key)) return res.status(403).json({ message: 'You do not have access to this data' });
     // Month manager: a device that still holds a deleted month must not bring it back.
     if (key === 'ww_sales_months' || key === 'ww_inventory_months') {
       const deletedMonths = await getDeletedMonthSet();
@@ -8367,6 +8477,7 @@ if (!process.env.VERCEL) {
 
       console.log(`Server running on port ${PORT}`);
       // Automatic new month: on start, then hourly (also done on every /api/months call).
+      undoDefaultRightsGrantOnce().then((r) => { if (r && r.ran) console.log('[Rights] took back edit/delete rights from ' + r.updated + ' supervisor/staff account(s)'); }).catch((err) => console.error('[Rights] undo failed:', err && err.message));
       ensureCurrentMonthShared().catch((err) => console.error('[Months] auto-add failed:', err && err.message));
       const monthTimer = setInterval(() => {
         ensureCurrentMonthShared().catch((err) => console.error('[Months] auto-add failed:', err && err.message));

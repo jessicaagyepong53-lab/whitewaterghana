@@ -80,9 +80,9 @@
         </thead>
         <tbody>
           <tr><td>Dashboard</td><td>Yes</td><td>No</td></tr>
-          <tr><td>Inventory &amp; Stock</td><td>Full</td><td>Supervisor: Edit/Delete enabled by default; Staff: Add only unless granted</td></tr>
-          <tr><td>Sales &amp; Invoicing</td><td>Full</td><td>Supervisor: Edit/Delete enabled by default; Staff: Add only unless granted</td></tr>
-          <tr><td>Purchase &amp; Vendors</td><td>Full</td><td>Supervisor: Edit/Delete enabled by default; Staff: Add only unless granted</td></tr>
+          <tr><td>Inventory &amp; Stock</td><td>Full</td><td>Supervisor and Staff: Add only until a CEO or Manager grants Edit/Delete</td></tr>
+          <tr><td>Sales &amp; Invoicing</td><td>Full</td><td>Supervisor and Staff: Add only until a CEO or Manager grants Edit/Delete</td></tr>
+          <tr><td>Purchase &amp; Vendors</td><td>Full</td><td>Supervisor and Staff: Add only until a CEO or Manager grants Edit/Delete</td></tr>
           <tr><td>Accounting</td><td>Full</td><td>No</td></tr>
           <tr><td>Record Vault</td><td>Full</td><td>No</td></tr>
           <tr><td>Production</td><td>Full</td><td>No</td></tr>
@@ -91,7 +91,7 @@
         </tbody>
       </table>
       <div class="info-box">
-        <p>CEO and Manager can grant or revoke edit/delete rights per user from the user edit form at any time.</p>
+        <p>New Supervisor and Staff accounts start with no edit/delete rights. Only a CEO or Manager can grant or revoke them, per user, from the user edit form.</p>
       </div>
     </div>
     <div id="um-tab-staff-actions" class="tab-panel">
@@ -235,7 +235,7 @@
   const ACCESS_LEVELS = {
     CEO: 'Always enabled',
     manager: 'Always enabled',
-    supervisor: 'Enabled by default',
+    supervisor: 'Grant required',
     staff: 'Grant required',
   };
 
@@ -630,7 +630,7 @@
       } else {
         canEditEl.disabled = false;
         if (!editingUserId) {
-          canEditEl.checked = selectedRole === 'supervisor';
+          canEditEl.checked = false;
         }
       }
     });

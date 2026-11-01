@@ -249,6 +249,7 @@ function buildEmailBody(analysis, kind) {
     `ROI on assets: ${analysis.profitRoi.roiPercent === null ? 'n/a' : analysis.profitRoi.roiPercent + '%'} | Revenue variability (CV): ${analysis.revenue.coefficientOfVariation}% - ${analysis.revenue.variabilityBand}`,
     `Indicative NPV: ${analysis.npv.npv.toLocaleString()} at a ${(analysis.discountRateInfo.rate * 100).toFixed(1)}% discount rate (${analysis.discountRateInfo.benchmark})`,
     `Demand vs. supply: ${analysis.demandSupply.condition}`,
+    analysis.budget && analysis.budget.available && analysis.budget.status !== 'no-budget' ? `Budget: ${analysis.budget.headline}` : '',
   ];
   if (analysis.partialYear) lines.push(`Note: operations ran for ${analysis.operatingMonths.length} of 12 months this year.`);
   if (n.risks && n.risks.length) {

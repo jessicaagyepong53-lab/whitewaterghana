@@ -854,6 +854,9 @@ function sectionSummary(L, a) {
   ]);
 
   L.callout(a.narrative.headline, pr.netProfit >= 0 ? 'good' : 'bad');
+  if (a.budget && a.budget.available && a.budget.status !== 'no-budget') {
+    L.callout(`Budget: ${a.budget.headline}`, a.budget.status === 'exceeded' ? 'bad' : 'good');
+  }
 
   L.h2('Health check in plain questions');
   scorecard(L, pl.scorecard);
@@ -1049,9 +1052,81 @@ function sectionProfitability(L, a) {
   L.text('How costs are sorted: accounts in the ledger with words like production, materials, packaging, film, cartons, fuel, transport, delivery or commission are treated as costs that rise with each bag. Everything else (salaries, utilities, rent) is treated as fixed.', { size: 7.5, color: C.muted });
 }
 
+function sectionBudget(L, a) {
+  const b = a.budget;
+  L.ensure(300);
+  L.h1('5. Budget: did spending stay within plan?', 'A budget is the amount we planned to spend. Each month is judged only once it has finished, against the budget that applied to that month. If no budget was entered by hand, the system estimates one from the company\'s own earlier spending.');
+  if (!b || !b.available) {
+    L.callout('Budget figures could not be prepared for this report.', 'info');
+    return;
+  }
+  if (b.status === 'no-budget') {
+    L.callout(b.headline, 'info');
+    L.text('As more months of expenses are recorded, the system will estimate a monthly and a yearly budget by itself. A budget can also be entered by hand on the Reports page, and a hand-entered figure always replaces the estimate.', { size: 8.5, color: C.muted });
+    return;
+  }
+  const tone = b.status === 'exceeded' ? C.bad : C.good;
+  simpleWords(L, b.plain);
+  L.tiles([
+    { label: 'Budget for the period', value: money(b.totalBudget), sub: b.source === 'manual' ? 'Set by management' : b.source === 'mixed' ? 'Part set by management, part estimated' : 'Estimated from earlier spending', color: C.brand },
+    { label: 'Actually spent', value: money(b.totalActual), sub: b.pctUsed === null ? '' : `${pct(b.pctUsed, 0)} of the budget used`, color: tone },
+    { label: b.variance > 0 ? 'Over budget by' : 'Under budget by', value: money(Math.abs(b.variance)), sub: `Over budget in ${b.exceededMonths.length} of ${b.monthsJudged} month${b.monthsJudged === 1 ? '' : 's'}`, color: tone },
+  ]);
+  L.h2('Month by month');
+  const verdictOf = (m) => {
+    if (!(m.budget > 0)) return { text: 'No budget yet', color: C.muted };
+    return m.status === 'exceeded' ? { text: 'Over budget', bold: true, color: C.bad } : { text: 'Within budget', bold: true, color: C.good };
+  };
+  L.table(
+    ['Month', 'Budget', 'Spent', 'Over (+) or under (-)', 'Verdict'],
+    b.months.map((m) => [
+      m.label,
+      m.budget > 0 ? money(m.budget) : '-',
+      money(m.actual),
+      m.budget > 0 ? `${m.variance > 0 ? '+' : ''}${money(m.variance)}` : '-',
+      verdictOf(m),
+    ]),
+    [95, 100, 100, 110, 85],
+    { align: ['left', 'right', 'right', 'right', 'left'] },
+  );
+  if (b.unjudgedActual > 0) {
+    L.text(`${money(b.unjudgedActual)} was spent in months that had no earlier records to base a budget on. That spending is shown above but left out of the totals.`, { size: 8.5, color: C.muted });
+  }
+
+  if (b.centres.length) {
+    L.h2('By cost centre');
+    L.table(
+      ['Cost centre', 'Budget', 'Spent', 'Used', 'Verdict'],
+      b.centres.map((c) => [
+        c.centre,
+        c.budget > 0 ? money(c.budget) : '-',
+        money(c.actual),
+        c.pct === null ? '-' : pct(c.pct, 0),
+        c.status === 'exceeded' ? { text: 'Over budget', bold: true, color: C.bad } : c.status === 'within' ? { text: 'Within budget', bold: true, color: C.good } : { text: 'No budget', color: C.muted },
+      ]),
+      [120, 100, 100, 70, 100],
+      { align: ['left', 'right', 'right', 'right', 'left'] },
+    );
+    if (b.overspentCentres.length) L.bullets([`Cost centres that went over: ${b.overspentCentres.join(', ')}.`], { color: C.bad });
+  }
+
+  if (b.yearly && b.yearly.comparable) {
+    const y = b.yearly;
+    L.h2(`The whole of ${y.year}`);
+    L.kv([
+      ['Yearly budget used for the verdict', y.budget > 0 ? `${money(y.budget)} (${y.source === 'manual' ? 'set by management' : 'system estimate'})` : 'None'],
+      ...(y.manualBudget ? [['System estimate for comparison', money(y.systemBudget)]] : []),
+      ['Spent in the year', money(y.actual)],
+      ['Share of the yearly budget used', y.pct === null ? 'n/a' : pct(y.pct, 0)],
+      ['Result for the year', y.status === 'exceeded' ? 'Over budget' : y.status === 'no-budget' ? 'No budget' : 'Within budget', y.status === 'exceeded' ? C.bad : C.good],
+    ], { labelWidth: 290 });
+  }
+  L.text('How the estimate works: for each cost centre the system averages the last six months of recorded expenses, limits one-off spikes, adds 10% headroom and rounds up. A budget entered by hand on the Reports page always replaces the estimate from the month it was set. This is a planning guide based on past spending, not an audited figure.', { size: 8.5, color: C.muted });
+}
+
 function sectionMarginal(L, a) {
   L.ensure(300);
-  L.h1('5. What one more bag adds', 'Should we push to sell more? Yes, as long as each extra bag earns more than it costs us to make and deliver.');
+  L.h1('6. What one more bag adds', 'Should we push to sell more? Yes, as long as each extra bag earns more than it costs us to make and deliver.');
   simpleWords(L, a.plain.sections.perBag);
   const m = a.marginal;
   const ue = a.unitEconomics;
@@ -1075,7 +1150,7 @@ function sectionMarginal(L, a) {
 
 function sectionPortfolio(L, a) {
   L.ensure(420);
-  L.h1('6. Our customers', 'Who buys the most, who is growing, and how much we depend on a few names.');
+  L.h1('7. Our customers', 'Who buys the most, who is growing, and how much we depend on a few names.');
   simpleWords(L, a.plain.sections.customers);
   L.callout(a.narrative.bcgText, 'info');
   if (a.portfolio.rows.length) {
@@ -1105,7 +1180,7 @@ function sectionPortfolio(L, a) {
 
 function sectionSupplyDemand(L, a) {
   L.ensure(230);
-  L.h1('7. Bags made against bags ordered', 'Ordered = bags on invoices (leaving out cancelled and unapproved ones). Made = bags produced, taken from the daily production log, Inventory, or completed batches, whichever is most complete for each month.');
+  L.h1('8. Bags made against bags ordered', 'Ordered = bags on invoices (leaving out cancelled and unapproved ones). Made = bags produced, taken from the daily production log, Inventory, or completed batches, whichever is most complete for each month.');
   simpleWords(L, a.plain.sections.supply);
   const ds = a.demandSupply;
   const months = a.months.filter((m) => a.periodSeries.some((s) => s.month === m));
@@ -1291,7 +1366,7 @@ function sectionBags(L, a) {
   const b = a.bags;
   if (!b || !b.window || !b.window.length) return;
   L.ensure(330);
-  L.h1('8. Bags: made, sold and given away', 'Sold = bags on paid invoices. Promo = free bags given on those invoices, counted separately from sold. Made = production records. Shaded months belong to this report.');
+  L.h1('9. Bags: made, sold and given away', 'Sold = bags on paid invoices. Promo = free bags given on those invoices, counted separately from sold. Made = production records. Shaded months belong to this report.');
   simpleWords(L, b.reading.slice(0, 2).join(' '));
 
   const p = b.period;
@@ -1392,7 +1467,7 @@ function sectionBags(L, a) {
 function sectionNpv(L, a) {
   L.ensure(400);
   const isQ = a.periodType === 'quarter';
-  L.h1('9. What future profit is worth today', 'A cedi received next year is worth a bit less than a cedi in your hand today. This section shrinks expected future profit to its value today, so different years can be compared fairly.');
+  L.h1('10. What future profit is worth today', 'A cedi received next year is worth a bit less than a cedi in your hand today. This section shrinks expected future profit to its value today, so different years can be compared fairly.');
   simpleWords(L, a.plain.sections.future);
   L.callout(a.narrative.npvText, 'info');
   L.kv([
@@ -1431,7 +1506,7 @@ function sectionNpv(L, a) {
 
 function sectionAnalyst(L, a) {
   L.ensure(400);
-  L.h1('10. Looking ahead, and what to do next', 'Our best guess for the next period, the main risks, and practical steps. All guesses come from a short history, so treat them as a guide.');
+  L.h1('11. Looking ahead, and what to do next', 'Our best guess for the next period, the main risks, and practical steps. All guesses come from a short history, so treat them as a guide.');
   const o = a.outlook;
   L.callout(a.narrative.outlookText, 'info');
   if (o) {
@@ -1562,6 +1637,7 @@ function buildReportPDF(analysis, meta = {}) {
       sectionCompare(L, analysis);
       sectionSeasonality(L, analysis);
       sectionProfitability(L, analysis);
+      sectionBudget(L, analysis);
       sectionMarginal(L, analysis);
       sectionPortfolio(L, analysis);
       sectionSupplyDemand(L, analysis);

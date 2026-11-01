@@ -1789,7 +1789,7 @@ function reportSyncFailure(info) {
    whether their tap registered. Usage:
      form.addEventListener('submit', guardSubmit(async (event) => { ... }));
 */
-function guardSubmit(handler) {
+function guardSubmit(handler, busyLabel) {
 	let inFlight = false;
 	return async function guardedSubmitHandler(event) {
 		if (inFlight) {
@@ -1799,8 +1799,11 @@ function guardSubmit(handler) {
 		inFlight = true;
 		const form = event && event.target && event.target.closest ? event.target.closest('form') : null;
 		const submitBtn = form ? form.querySelector('button[type="submit"], input[type="submit"]') : null;
-		const originalText = submitBtn ? submitBtn.textContent : '';
-		if (submitBtn) submitBtn.disabled = true;
+		const originalText = submitBtn && submitBtn.tagName === 'BUTTON' ? submitBtn.textContent : '';
+		if (submitBtn) {
+			submitBtn.disabled = true;
+			if (originalText) submitBtn.textContent = busyLabel || 'Please wait…';
+		}
 		try {
 			await handler(event);
 		} finally {
@@ -1811,6 +1814,35 @@ function guardSubmit(handler) {
 			}
 		}
 	};
+}
+
+/* Safety net for EVERY form: a second submit of the same form within 0.7s is ignored, so a
+   double-click or double-tap can never save the same entry twice. */
+document.addEventListener('submit', (event) => {
+	const form = event.target;
+	if (!form || form.tagName !== 'FORM') return;
+	const now = Date.now();
+	if (form.__wwLastSubmitMs && now - form.__wwLastSubmitMs < 700) {
+		event.preventDefault();
+		event.stopImmediatePropagation();
+		return;
+	}
+	form.__wwLastSubmitMs = now;
+}, true);
+
+/* Plain-English reason for a failed sign-in / password request (never just "error"). */
+function authErrorMessage(status, serverMsg) {
+	const msg = String(serverMsg || '').trim();
+	if (!status) return 'Cannot reach the server. Check your internet connection and try again. Nothing was sent.';
+	if (status === 429) return msg || 'Too many attempts in a short time. Please wait a few minutes, then try again.';
+	if (status === 503) return 'The system is starting up or temporarily unavailable. Wait about 10 seconds, then try again.';
+	if (status >= 500) return `The server ran into a problem (error ${status}). Please try again in a moment. If it keeps happening, contact the CEO.`;
+	if (status === 401) return msg || 'The email or password is not correct.';
+	if (status === 403) return msg || 'This account is not allowed to do that.';
+	if (status === 404) return msg || 'No matching account was found.';
+	if (status === 409) return msg || 'This clashes with an existing record, for example an account with the same email.';
+	if (status === 400 || status === 422) return msg || 'Some of the details are missing or not valid. Please check them and try again.';
+	return msg || `Something unexpected happened (error ${status}). Please try again.`;
 }
 
 /* ── Seed flag helpers (synced to server so flags persist across devices) ── */
@@ -4030,12 +4062,14 @@ async function saveOneEquipmentToServer(eq) {
 			}),
 		});
 		if (!res.ok) {
-			showDeleteToast('Equipment save failed — please refresh and try again.');
+			let info = {};
+			try { info = await res.json(); } catch (_e) { /* no JSON body */ }
+			showDeleteToast(friendlyErrorMessage('save the equipment changes', { status: res.status, code: info && info.code, message: info && info.message }));
 			return false;
 		}
 		return true;
 	} catch (_err) {
-		showDeleteToast('Could not reach server to save equipment changes.');
+		showDeleteToast(friendlyErrorMessage('save the equipment changes', { status: 0 }));
 		return false;
 	}
 }
@@ -5980,7 +6014,7 @@ async function initInventoryPage() {
 
 	if (modalForm && !modalForm.dataset.bound) {
 		modalForm.dataset.bound = '1';
-		modalForm.addEventListener('submit', async (event) => {
+		modalForm.addEventListener('submit', guardSubmit(async (event) => {
 			event.preventDefault();
 			if (!currentEntity) return;
 			invTrace('modal:submit:start', { entity: currentEntity, editingIdx, month: currentInventoryMonth });
@@ -6095,10 +6129,12 @@ async function initInventoryPage() {
 							const result = await r.json();
 							if (result && result.id) newEq.id = result.id;
 						} else {
-							showDeleteToast('Equipment save failed — please refresh and try again.');
+							let info = {};
+							try { info = await r.json(); } catch (_e) { /* no JSON body */ }
+							showDeleteToast(friendlyErrorMessage('save the new equipment', { status: r.status, code: info && info.code, message: info && info.message }));
 						}
 					} catch (_err) {
-						showDeleteToast('Could not reach server to save new equipment.');
+						showDeleteToast(friendlyErrorMessage('save the new equipment', { status: 0 }));
 					}
 				}
 				persistInventoryMonthState();
@@ -6132,7 +6168,7 @@ async function initInventoryPage() {
 			closeModal(true);
 			rerenderInventory();
 			invTrace('modal:submit:done', { entity: submittedEntity, month: currentInventoryMonth });
-		});
+		}, 'Saving…'));
 	}
 
 	if (!document.__wwInventoryBound) {
@@ -9753,7 +9789,7 @@ function initAccountingPage() {
 			fields: [
 				{ id: 'code', label: 'Currency Code', type: 'text', required: true, placeholder: 'e.g. USD' },
 				{ id: 'name', label: 'Currency Name', type: 'text', required: true, placeholder: 'e.g. US Dollar' },
-				{ id: 'rate', label: 'Rate to GH₵', type: 'number', min: '0', step: '0.01', required: true, placeholder: '1 unit = ? GH₵' },
+				{ id: 'rate', label: 'Rate to GH₵ (1 unit = ? GH₵)', type: 'number', min: '0', step: 'any', required: true, placeholder: 'Leave as the market rate to follow live changes' },
 			],
 		},
 		salary: {
@@ -9909,7 +9945,7 @@ function initAccountingPage() {
 	};
 	let collapsedCashbookMonths = loadCollapsedCashbookMonths();
 
-	const CURRENCY_ICONS = { USD: 'fa-solid fa-dollar-sign', GBP: 'fa-solid fa-sterling-sign', EUR: 'fa-solid fa-euro-sign' };
+	const CURRENCY_ICONS = { USD: 'fa-solid fa-dollar-sign', GBP: 'fa-solid fa-sterling-sign', EUR: 'fa-solid fa-euro-sign', CNY: 'fa-solid fa-yen-sign', JPY: 'fa-solid fa-yen-sign', NGN: 'fa-solid fa-naira-sign', CAD: 'fa-solid fa-dollar-sign', AUD: 'fa-solid fa-dollar-sign' };
 
 	const taxModal = document.getElementById('tax-record-modal');
 	const taxModalTitle = document.getElementById('tax-modal-title');
@@ -10414,6 +10450,10 @@ function initAccountingPage() {
 				if (entity === 'salary' && !row.month && row.week) {
 					setVal('month', String(row.week).slice(0, 7));
 				}
+				/* A currency that follows the market shows today's market rate, so saving without changing it keeps it live. */
+				if (entity === 'currency' && !row.manual && window.WWFx && window.WWFx.liveRate(row.code) > 0) {
+					setVal('rate', window.WWFx.liveRate(row.code));
+				}
 				/* Restore individual note fields from notes array */
 				if (Array.isArray(row.notes)) {
 					row.notes.forEach((n, i) => setVal('note' + (i + 1), n));
@@ -10571,7 +10611,11 @@ function initAccountingPage() {
 				const code = getValue('code').toUpperCase();
 				const name = getValue('name');
 				if (!code || !name) return;
-				const data = { code, name, rate: getNum('rate') };
+				/* A rate left at today's market value keeps following the market; any other figure is the user's own and overrides it. */
+				const typedRate = getNum('rate');
+				const marketNow = window.WWFx ? window.WWFx.liveRate(code) : 0;
+				const followsMarket = marketNow > 0 && Math.abs(typedRate - marketNow) / marketNow < 0.0005;
+				const data = followsMarket ? { code, name, rate: marketNow, manual: false } : { code, name, rate: typedRate, manual: true };
 				if (editingAccIdx >= 0 && accountingData.currencies[editingAccIdx]) {
 					Object.assign(accountingData.currencies[editingAccIdx], data);
 					pendingAccountingActivity = { action: 'updated', entity: 'Currency', summary: 'Currency updated', details: 'Currency entry saved in accounting' };
@@ -10694,6 +10738,39 @@ function initAccountingPage() {
 			printCurrentSalarySelection();
 			return;
 		}
+		const fxMarketBtn = event.target.closest('.fx-use-market-btn');
+		if (fxMarketBtn) {
+			event.stopPropagation();
+			const cur = accountingData.currencies[Number(fxMarketBtn.getAttribute('data-fx-idx'))];
+			if (cur) {
+				const marketNow = window.WWFx ? window.WWFx.liveRate(cur.code) : 0;
+				cur.manual = false;
+				if (marketNow > 0) cur.rate = marketNow;
+				appendAccountingBusinessActivity('updated', 'Currency', 'Currency switched to market rate', cur.code + ' now follows the live market rate');
+				saveAccountingDataToStorage();
+				renderAccountingPage();
+				showToast(cur.code + ' now follows the live market rate.', 'success');
+			}
+			return;
+		}
+		const fxPopularBtn = event.target.closest('.fx-add-popular-btn');
+		if (fxPopularBtn) {
+			event.stopPropagation();
+			const have = new Set(accountingData.currencies.map((c) => String(c.code || '').toUpperCase()));
+			let added = 0;
+			(window.WWFx ? window.WWFx.POPULAR : []).forEach((p) => {
+				if (have.has(p.code)) return;
+				accountingData.currencies.push({ code: p.code, name: p.name, rate: window.WWFx.liveRate(p.code) || 0, manual: false });
+				added += 1;
+			});
+			if (added) {
+				appendAccountingBusinessActivity('added', 'Currency', 'Currencies added', added + ' popular currencies added (live rates)');
+				saveAccountingDataToStorage();
+				renderAccountingPage();
+				showToast(added + ' currencies added. They follow the live market.', 'success');
+			}
+			return;
+		}
 		const editBtn = event.target.closest('.acc-edit-btn');
 		if (editBtn) {
 			event.stopPropagation();
@@ -10758,6 +10835,46 @@ function initAccountingPage() {
 			if (toastMsg) setTimeout(() => showDeleteToast(toastMsg), 50);
 		}
 	});
+
+	const escCur = (v) => String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+	function renderCurrencyGrid() {
+		const grid = document.getElementById('currency-grid');
+		if (!grid) return;
+		const fx = window.WWFx;
+		const list = accountingData.currencies;
+		if (fx) fx.setCurrencies(list);
+		if (!list.length) {
+			grid.innerHTML = '<div class="fx-empty"><p>No currencies yet.</p><button type="button" class="btn-primary fx-add-popular-btn"><i class="fa-solid fa-plus"></i> Add popular currencies (USD, EUR, GBP, CNY, NGN, XOF, CAD, ZAR)</button><p class="fx-muted">They follow the live market automatically. You can change any rate yourself afterwards.</p></div>';
+			return;
+		}
+		grid.innerHTML = list.map((cur, idx) => {
+			const live = fx ? fx.liveRate(cur.code) : 0;
+			const manual = !!cur.manual && Number(cur.rate) > 0;
+			const rate = fx ? fx.rateFor(cur) : (Number(cur.rate) || 0);
+			const show = (n) => (fx ? fx.fmtRate(n) : Number(n).toFixed(2));
+			const sample = rate > 0 ? (100 / rate).toFixed(2) : '0.00';
+			const icon = CURRENCY_ICONS[cur.code] || 'fa-solid fa-coins';
+			const badge = manual
+				? '<span class="fx-badge fx-badge-manual" title="You set this rate. It stays until you switch back to the market rate.">Set by you</span>'
+				: live > 0
+					? '<span class="fx-badge fx-badge-live" title="Follows the live market rate"><i class="fa-solid fa-signal"></i> Live market</span>'
+					: '<span class="fx-badge fx-badge-saved" title="Live rates are not available right now">Last saved</span>';
+			const marketLine = manual && live > 0
+				? '<p class="cur-market">Market today: 1 ' + escCur(cur.code) + ' = ' + show(live) + ' GH₵ <button type="button" class="fx-use-market-btn" data-fx-idx="' + idx + '">Use market rate</button></p>'
+				: '';
+			return '<div class="currency-card"><div class="cur-top"><div class="cur-left"><span class="cur-globe"><i class="fa-solid fa-globe"></i></span><div><p class="cur-code">' + escCur(cur.code) + '</p><p class="cur-name">' + escCur(cur.name) + '</p></div></div><span class="cur-symbol"><i class="' + icon + '"></i></span></div>' +
+				'<p class="cur-rate">1 ' + escCur(cur.code) + ' = ' + show(rate) + ' GH₵</p><p class="cur-sample">100 GH₵ ≈ ' + sample + ' ' + escCur(cur.code) + '</p>' +
+				marketLine +
+				'<div class="cur-foot">' + badge + '<div class="row-actions"><button type="button" class="btn-edit acc-edit-btn" data-edit-entity="currency" data-edit-idx="' + idx + '" title="Change this rate"><i class="fa-solid fa-pen-to-square"></i></button><button type="button" class="btn-delete acc-delete-btn" data-delete-entity="currency" data-delete-idx="' + idx + '" title="Remove this currency"><i class="fa-solid fa-trash"></i></button></div></div></div>';
+		}).join('');
+	}
+
+	/* Live rates arrive (or are refreshed): redraw the cards only. */
+	if (!window.__wwFxGridBound) {
+		window.__wwFxGridBound = true;
+		document.addEventListener('ww-fx-updated', () => { try { renderCurrencyGrid(); } catch (_e) { /* page not ready */ } });
+	}
 
 	function renderAccountingPage() {
 		const ledger = accountingData.ledger;
@@ -11173,17 +11290,8 @@ function initAccountingPage() {
 			}
 		}
 
-		/* Multi-Currency */
-		const currencyGrid = document.getElementById('currency-grid');
-		if (currencyGrid) {
-			currencyGrid.innerHTML = currencies.length === 0
-				? '<p style="color:#94a3b8;text-align:center;grid-column:1/-1;">No currencies yet. Click "Add Currency" to start.</p>'
-				: currencies.map((cur) => {
-					const sample = cur.rate > 0 ? (100 / cur.rate).toFixed(2) : '0.00';
-					const icon = CURRENCY_ICONS[cur.code] || 'fa-solid fa-coins';
-					return `<div class="currency-card"><div class="cur-top"><div class="cur-left"><span class="cur-globe"><i class="fa-solid fa-globe"></i></span><div><p class="cur-code">${cur.code}</p><p class="cur-name">${cur.name}</p></div></div><span class="cur-symbol"><i class="${icon}"></i></span></div><p class="cur-rate">1 ${cur.code} = ${cur.rate.toFixed(2)} GH₵</p><p class="cur-sample">100 GH₵ ≈ ${sample} ${cur.code}</p></div>`;
-				}).join('');
-		}
+		/* Multi-Currency (live market rates, user rates override) */
+		renderCurrencyGrid();
 
 		taxRenderTable();
 
@@ -11925,11 +12033,13 @@ function initAccountingPage() {
 			let blob;
 			try {
 				const response = await fetch(previewUrl, { credentials: 'include', cache: 'no-store' });
-				if (!response.ok) throw new Error(`Open failed (${response.status})`);
+				if (!response.ok) { const openErr = new Error(`Open failed (${response.status})`); openErr.status = response.status; throw openErr; }
 				blob = await response.blob();
-			} catch (_e) {
+			} catch (openError) {
 				if (viewerLoading) viewerLoading.style.display = 'none';
-				alert('Could not open this file in-app. Please try again.');
+				alert(openError && openError.status === 404
+					? 'This file could not be found. It may have been deleted or moved. Refresh the Record Vault and try again.'
+					: friendlyErrorMessage('open this file', { status: (openError && openError.status) || 0 }));
 				return;
 			}
 
@@ -12016,7 +12126,7 @@ function initAccountingPage() {
 			const downloadUrl = getDownloadUrl(file.fileId);
 			try {
 				const response = await fetch(downloadUrl, { credentials: 'include', cache: 'no-store' });
-				if (!response.ok) throw new Error(`Download failed (${response.status})`);
+				if (!response.ok) { const dlErr = new Error(`Download failed (${response.status})`); dlErr.status = response.status; throw dlErr; }
 				const blob = await response.blob();
 				const objectUrl = URL.createObjectURL(blob);
 				const anchor = document.createElement('a');
@@ -12028,8 +12138,10 @@ function initAccountingPage() {
 				setTimeout(() => {
 					try { URL.revokeObjectURL(objectUrl); } catch (_e) { /* ignore */ }
 				}, 2000);
-			} catch (_e) {
-				alert('Could not download this file. Please try again.');
+			} catch (downloadError) {
+				alert(downloadError && downloadError.status === 404
+					? 'This file could not be found. It may have been deleted or moved. Refresh the Record Vault and try again.'
+					: friendlyErrorMessage('download this file', { status: (downloadError && downloadError.status) || 0 }));
 			}
 		};
 
@@ -14859,65 +14971,10 @@ function renderReportsData() {
 		}).join('');
 	}
 
-	// ── Cost Centre Performance table ──
-	const budgets = JSON.parse(localStorage.getItem('ww_cost_centre_budgets') || '{}');
-	const centreBody = document.getElementById('cost-centre-tbody');
-	if (centreBody) {
-		if (costCentrePerformance.length > 0) {
-			centreBody.innerHTML = costCentrePerformance.map((centre) => {
-				const bgt = budgets[centre.centre] || 0;
-				centre.budget = bgt;
-				const variance = centre.actual - bgt;
-				const status = bgt === 0 ? 'no budget set' : variance <= 0 ? 'within budget' : variance < 300 ? 'watch' : 'over budget';
-				const pillClass = bgt === 0 ? 'status-blue' : variance <= 0 ? 'status-green' : variance < 300 ? 'status-yellow' : 'status-red';
-				return `
-					<tr>
-						<td>${centre.centre}</td>
-						<td>${bgt ? formatCurrency(bgt) : '—'}</td>
-						<td>${formatCurrency(centre.actual)}</td>
-						<td>${bgt ? (variance >= 0 ? '+' : '') + formatCurrency(variance) : '—'}</td>
-						<td><span class="status-pill ${pillClass}">${status}</span></td>
-						<td><button class="btn-edit rep-budget-btn" data-centre="${centre.centre}" data-budget="${bgt}"><i class="fa-solid fa-pen-to-square"></i></button></td>
-					</tr>
-				`;
-			}).join('');
-		} else {
-			centreBody.innerHTML = `<tr><td colspan="6" style="color:#64748b;text-align:center;padding:20px">No expense entries for ${filterLabel}.</td></tr>`;
-		}
-	}
-
-	// Budget edit button handler
-	if (centreBody && !centreBody.__budgetBound) {
-		centreBody.__budgetBound = true;
-		centreBody.addEventListener('click', (e) => {
-			const btn = e.target.closest('.rep-budget-btn');
-			if (!btn) return;
-			const centre = btn.getAttribute('data-centre');
-			const current = Number(btn.getAttribute('data-budget')) || 0;
-			const modal = document.getElementById('budget-modal');
-			document.getElementById('budget-modal-title').textContent = `Set Budget — ${centre}`;
-			document.getElementById('budget-centre-key').value = centre;
-			document.getElementById('budget-centre-name').value = centre;
-			document.getElementById('budget-amount').value = current || '';
-			modal.style.display = 'flex';
-		});
-	}
-
-	// Budget form submit handler
-	const budgetForm = document.getElementById('budget-form');
-	if (budgetForm && !budgetForm.__bound) {
-		budgetForm.__bound = true;
-		budgetForm.addEventListener('submit', (e) => {
-			e.preventDefault();
-			const centre = document.getElementById('budget-centre-key').value;
-			const amt = Number(document.getElementById('budget-amount').value) || 0;
-			const stored = JSON.parse(localStorage.getItem('ww_cost_centre_budgets') || '{}');
-			stored[centre] = amt;
-			localStorage.setItem('ww_cost_centre_budgets', JSON.stringify(stored));
-			syncToServer('ww_cost_centre_budgets', stored);
-			document.getElementById('budget-modal').style.display = 'none';
-			renderReportsData();
-		});
+	// ── Budget tab: system-estimated budget (manual figures override it) ──
+	// Drawn by src/budget-ui.js from src/budget-engine.js; replaces the old cost-centre table.
+	if (typeof window.renderBudgetTab === 'function') {
+		try { window.renderBudgetTab(); } catch (budgetErr) { console.warn('[Budget] could not draw the Budget tab:', budgetErr); }
 	}
 
 	// ── Ops metric cards (from filtered batches) ──
@@ -14991,7 +15048,9 @@ async function postJson(url, payload) {
 			body: JSON.stringify(payload),
 		}, { maxRetries: 1, baseDelayMs: 500, timeoutMs: 15000, silent: true });
 	} catch (networkError) {
-		throw new Error('Cannot reach server. Check your internet connection and try again.');
+		const netErr = new Error(authErrorMessage(0, ''));
+		netErr.status = 0;
+		throw netErr;
 	}
 
 	let data = {};
@@ -15002,7 +15061,10 @@ async function postJson(url, payload) {
 	}
 
 	if (!response.ok) {
-		throw new Error(data.message || `Server error (${response.status})`);
+		const httpErr = new Error(authErrorMessage(response.status, data.message));
+		httpErr.status = response.status;
+		httpErr.code = data.code;
+		throw httpErr;
 	}
 	return data;
 }
@@ -15013,7 +15075,7 @@ function bindPasswordAssistanceForms() {
 	const resetForm = document.getElementById('reset-password-form');
 
 	if (forgotForm) {
-		forgotForm.addEventListener('submit', async (event) => {
+		forgotForm.addEventListener('submit', guardSubmit(async (event) => {
 			event.preventDefault();
 			const formData = new FormData(forgotForm);
 			const email = String(formData.get('email') || '').trim();
@@ -15024,11 +15086,11 @@ function bindPasswordAssistanceForms() {
 			} catch (error) {
 				setAuthMessage(error.message || 'Could not process request.', true);
 			}
-		});
+		}, 'Checking…'));
 	}
 
 	if (forgotResetForm) {
-		forgotResetForm.addEventListener('submit', async (event) => {
+		forgotResetForm.addEventListener('submit', guardSubmit(async (event) => {
 			event.preventDefault();
 			const formData = new FormData(forgotResetForm);
 			const email = String(formData.get('email') || '').trim();
@@ -15057,11 +15119,11 @@ function bindPasswordAssistanceForms() {
 			} catch (error) {
 				setAuthMessage(error.message || 'Could not reset password.', true);
 			}
-		});
+		}, 'Resetting…'));
 	}
 
 	if (resetForm) {
-		resetForm.addEventListener('submit', async (event) => {
+		resetForm.addEventListener('submit', guardSubmit(async (event) => {
 			event.preventDefault();
 			const formData = new FormData(resetForm);
 			const email = String(formData.get('email') || '').trim();
@@ -15098,7 +15160,7 @@ function bindPasswordAssistanceForms() {
 			} catch (error) {
 				setAuthMessage(error.message || 'Could not reset password.', true);
 			}
-		});
+		}, 'Changing password…'));
 	}
 }
 

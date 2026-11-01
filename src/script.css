@@ -4561,3 +4561,106 @@ body[data-page="sales"] .ops-topbar > .ops-nav a.is-active {
 	.kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 	.ops-main { padding-left: 14px; padding-right: 14px; }
 }
+
+/* ═══════════════════════════════════════════════════════════════
+   RESPONSIVE FIX 2 (tablet / phone / desktop)  - added 31 Oct 2026
+   Fixes seen on iPad: month bar buttons overlapping the dropdown,
+   stat cards stretching past the screen, big numbers cut off.
+   ═══════════════════════════════════════════════════════════════ */
+
+/* 1. Month bar: buttons wrap onto a new line instead of squeezing the dropdown. */
+.month-selector-bar { flex-wrap: wrap; row-gap: 8px; }
+.month-selector-left { flex: 0 0 auto; flex-wrap: nowrap; }
+.month-selector-left label { width: auto; }
+.month-selector-bar select { min-width: 150px; }
+.month-selector-bar button { flex: 0 0 auto; }
+.month-selector-bar button.ww-del-month-btn { margin-left: 0; }
+
+/* 2. Stat cards: as many per row as fit (min 170px), never wider than the screen.
+   The old "repeat(4, 1fr)" let one long line push the whole row past the edge. */
+.stats-row { grid-template-columns: repeat(auto-fit, minmax(min(100%, 170px), 1fr)); }
+.stats-row > * { min-width: 0; }
+.split-meta span { white-space: normal; overflow-wrap: anywhere; }
+.stat-card .s-meta { overflow-wrap: anywhere; }
+
+/* 3. Big numbers shrink to fit their card instead of being cut off. */
+.stats-row > .stat-card, .kpi-grid > .kpi-card-v2 { container-type: inline-size; }
+.stat-card .s-value { font-size: 1.4rem; overflow-wrap: anywhere; line-height: 1.2; }
+.kpi-card-v2 .kpi-value { font-size: 1.5rem; overflow-wrap: anywhere; line-height: 1.2; }
+@supports (font-size: 1cqi) {
+	.stat-card .s-value { font-size: clamp(1rem, 11cqi, 1.4rem); }
+	.kpi-card-v2 .kpi-value { font-size: clamp(1rem, 11cqi, 1.5rem); }
+}
+.kpi-grid > * { min-width: 0; }
+
+/* 4. Tablet widths: keep two or three cards per row, never one cramped row. */
+@media (min-width: 641px) and (max-width: 1100px) {
+	.kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (min-width: 1101px) {
+	.kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+
+/* 5. Main column may shrink below its content width. */
+.ops-main { min-width: 0; max-width: 100%; }
+.page-header, .panel { min-width: 0; }
+
+/* ═══════════════════════════════════════════════════════════════
+   BUDGET TAB (Reports)  - added 31 Oct 2026
+   ═══════════════════════════════════════════════════════════════ */
+.bud-toolbar { display: flex; justify-content: space-between; align-items: flex-end; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.bud-month-pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.bud-month-pick label { font-weight: 600; font-size: 0.88rem; color: #1e3a5f; }
+.bud-month-pick input[type="month"] { padding: 7px 10px; border: 1px solid #b6d4e8; border-radius: 8px; background: #f0f7ff; color: #1e3a5f; font: inherit; font-size: 0.9rem; }
+.bud-muted { color: #64748b; font-size: 0.85rem; }
+.bud-h { margin: 20px 0 8px; font-size: 1rem; color: #0a3858; }
+#bud-root .stats-row { margin-bottom: 4px; }
+.bud-banner { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border-radius: 12px; border: 1px solid; margin-bottom: 12px; }
+.bud-banner > i { font-size: 1.2rem; margin-top: 2px; flex: 0 0 auto; }
+.bud-banner-sub { margin-top: 4px; font-size: 0.88rem; opacity: 0.9; font-weight: 500; }
+.bud-banner.ok   { background: #f0fdf4; border-color: #bbf7d0; color: #166534; }
+.bud-banner.warn { background: #fffbeb; border-color: #fde68a; color: #92400e; }
+.bud-banner.bad  { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+.bud-banner.info { background: #eff6ff; border-color: #bfdbfe; color: #1e40af; }
+.bud-src { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 0.7rem; font-weight: 700; letter-spacing: 0.02em; vertical-align: middle; white-space: nowrap; }
+.bud-src-system { background: #e0f2fe; color: #075985; }
+.bud-src-manual { background: #ede9fe; color: #5b21b6; }
+.bud-usedcell { min-width: 130px; }
+.bud-bar { display: inline-block; vertical-align: middle; width: 80px; height: 8px; border-radius: 999px; background: #e2e8f0; overflow: hidden; margin-right: 8px; }
+.bud-bar > span { display: block; height: 100%; border-radius: 999px; }
+.bud-bar > span.ok { background: #22c55e; } .bud-bar > span.warn { background: #f59e0b; } .bud-bar > span.bad { background: #ef4444; }
+.bud-pct { font-size: 0.82rem; color: #475569; }
+tr.bud-total td { font-weight: 700; background: #f8fafc; border-top: 2px solid #cbd5e1; }
+tr.bud-current td { background: #f0f9ff; }
+.bud-empty { text-align: center; color: #64748b; padding: 20px !important; }
+.bud-verdict.ok { color: #15803d; } .bud-verdict.warn { color: #b45309; } .bud-verdict.bad { color: #b91c1c; }
+.bud-method { margin-top: 18px; }
+.bud-method p { margin: 6px 0 0; }
+#bud-modal .form-actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+@media (max-width: 640px) { .bud-month-pick { width: 100%; } .bud-month-pick input { flex: 1 1 auto; } }
+
+/* ═══════════════════════════════════════════════════════════════
+   MULTI-CURRENCY: live rates + converter  - added 31 Oct 2026
+   ═══════════════════════════════════════════════════════════════ */
+.fx-converter { background: linear-gradient(135deg, #f0f8ff, #e8f4fd); border: 1px solid #cde3f3; border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+.fx-head { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+.fx-head h3 { margin: 0; font-size: 1.02rem; color: #0a3b5f; }
+.fx-head .fx-refresh { margin-left: auto; }
+.fx-status { font-size: 0.8rem; color: #587289; }
+.fx-status.fx-ok { color: #15803d; } .fx-status.fx-warn { color: #b45309; }
+.fx-row { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.fx-field { display: flex; flex-direction: column; gap: 4px; flex: 1 1 160px; min-width: 0; }
+.fx-field > span { font-size: 0.78rem; font-weight: 700; color: #1e3a5f; }
+.fx-field input, .fx-field select { padding: 9px 10px; border: 1px solid #b6d4e8; border-radius: 8px; background: #fff; font: inherit; color: #0a3b5f; min-width: 0; width: 100%; }
+.fx-swap { flex: 0 0 auto; width: 40px; height: 40px; border-radius: 50%; border: 1px solid #b6d4e8; background: #fff; color: #0077b6; cursor: pointer; }
+.fx-swap:hover { background: #e0f2fe; }
+.fx-result { margin-top: 12px; display: flex; flex-direction: column; gap: 2px; font-size: 1.15rem; color: #0a3b5f; overflow-wrap: anywhere; }
+.fx-muted { color: #64748b; font-size: 0.82rem; font-weight: 500; }
+.fx-empty { grid-column: 1 / -1; text-align: center; padding: 22px 12px; color: #587289; }
+.cur-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+.fx-badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 0.7rem; font-weight: 700; white-space: nowrap; }
+.fx-badge-live { background: #dcfce7; color: #166534; } .fx-badge-manual { background: #ede9fe; color: #5b21b6; } .fx-badge-saved { background: #fef3c7; color: #92400e; }
+.cur-market { font-size: 0.78rem; color: #64748b; margin: 4px 0 0; }
+.fx-use-market-btn { margin-left: 6px; border: 1px solid #0077b6; background: #fff; color: #0077b6; border-radius: 6px; padding: 2px 8px; font: inherit; font-size: 0.75rem; font-weight: 600; cursor: pointer; }
+.fx-use-market-btn:hover { background: #0077b6; color: #fff; }
+@media (max-width: 640px) { .fx-swap { align-self: flex-end; } .fx-head .fx-refresh { margin-left: 0; } }

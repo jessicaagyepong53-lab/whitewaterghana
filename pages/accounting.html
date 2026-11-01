@@ -827,10 +827,11 @@
       </div>
     </div>
     <div id="acc-tab-currency" class="tab-panel">
+      <div class="fx-converter" id="fx-converter"></div>
       <div class="currency-grid" id="currency-grid"></div>
       <div class="table-tools table-tools-bottom"><button type="button" class="btn-secondary acc-add-btn" data-add-entity="currency">Add Currency <i class="fa-solid fa-plus"></i></button></div>
       <div class="info-box">
-        <p>Multi-Currency Support<br>The system supports transactions in multiple currencies. Exchange rates are updated daily and all transactions are converted to the base currency (GH₵) in the general ledger.</p>
+        <p>Multi-Currency Support<br>Rates follow the live market for the Ghana cedi and refresh automatically about every 10 minutes. They are market (mid-rate) figures, so your bank or forex bureau may quote slightly differently. Use the pencil to type your own rate for any currency; your rate then overrides the market one until you choose &quot;Use market rate&quot;. All transactions are converted to the base currency (GH₵) in the general ledger.</p>
       </div>
     </div>
     <div id="acc-tab-quarterly" class="tab-panel">
@@ -993,6 +994,7 @@
 </main>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <script src="../src/script.js?v=20261029a"></script>
+  <script src="../src/fx-live.js?v=20261031a"></script>
 <script src="../src/assistant.js?v=20261029a"></script>
 <script src="../src/conn-status.js?v=20261029a"></script>
 <script src="../src/report-reader.js?v=20261029a"></script>

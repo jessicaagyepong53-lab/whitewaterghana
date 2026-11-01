@@ -32,6 +32,15 @@ const ACCOUNTING_KEY = 'ww_accounting_data_v2';
 const PRODUCTION_KEY = 'ww_production_batches';
 const DAILY_PRODUCTION_KEY = 'ww_daily_production';
 const FINISHED_PRODUCTS_KEY = 'ww_finished_products';
+const BUDGET_KEY = 'ww_cost_centre_budgets';
+
+// The budget rules live in ONE shared file (src/budget-engine.js) so this report and the
+// Reports page can never disagree. If the file cannot be found the report is still produced,
+// just without the budget section.
+let BudgetEngine = null;
+for (const candidate of ['../../src/budget-engine', '../src/budget-engine', './budget-engine']) {
+  try { BudgetEngine = require(candidate); break; } catch (_e) { /* try the next location */ }
+}
 
 const NON_DEMAND_STATUSES = new Set(['pending_approval', 'cancelled', 'canceled', 'void', 'voided', 'rejected', 'draft']);
 const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
@@ -1620,14 +1629,105 @@ function computeBagsAnalysis({ invoices, supply, months, endMonth, label, previo
 
 /* ── Orchestration ───────────────────────────────────────────────── */
 
+/* ── Budget (system estimate, manual figures override) ─────────────── */
+
+async function loadBudgetStore(AppData) {
+  try {
+    const doc = await AppData.findOne({ key: BUDGET_KEY }).lean();
+    return (doc && doc.data && typeof doc.data === 'object' && !Array.isArray(doc.data)) ? doc.data : {};
+  } catch (_e) {
+    return {};
+  }
+}
+
+// Judges every month of the period against the budget that applied to that month, using the same
+// rules as the Reports page. Months with no history behind them (no budget could be estimated)
+// are listed but not judged, so the totals compare like with like.
+function computeBudgetSection({ ledger, store, months, periodType, year }) {
+  if (!BudgetEngine) return { available: false };
+  const B = BudgetEngine;
+  const actuals = B.monthlyActuals(ledger);
+  const [ey, em] = months[months.length - 1].split('-').map(Number);
+  const asOf = new Date(ey, em, 1); // first day after the period, so every month in it counts as finished
+  const reports = months.map((m) => B.monthReport(m, actuals, store, asOf));
+  const judged = reports.filter((r) => r.totalBudget > 0);
+
+  const totalBudget = round2(judged.reduce((s, r) => s + r.totalBudget, 0));
+  const totalActual = round2(judged.reduce((s, r) => s + r.totalActual, 0));
+  const unjudgedActual = round2(reports.filter((r) => !(r.totalBudget > 0)).reduce((s, r) => s + r.totalActual, 0));
+  const exceededMonths = judged.filter((r) => r.status === 'exceeded');
+  const variance = round2(totalActual - totalBudget);
+  const pctUsed = totalBudget > 0 ? round2((totalActual / totalBudget) * 100) : null;
+  const status = !judged.length ? 'no-budget' : totalActual > totalBudget ? 'exceeded' : 'within';
+
+  const manualMonths = judged.filter((r) => r.source === 'manual' || r.source === 'mixed').length;
+  const source = !judged.length ? 'none' : manualMonths === 0 ? 'system' : manualMonths === judged.length && judged.every((r) => r.source === 'manual') ? 'manual' : 'mixed';
+
+  const centres = B.CENTRES.map((centre) => {
+    let budget = 0; let actual = 0; let manual = false;
+    judged.forEach((r) => {
+      const row = r.rows.find((x) => x.centre === centre);
+      if (!row) return;
+      budget += row.budget; actual += row.actual;
+      if (row.source === 'manual') manual = true;
+    });
+    return {
+      centre, budget: round2(budget), actual: round2(actual), variance: round2(actual - budget),
+      pct: budget > 0 ? round2((actual / budget) * 100) : null,
+      status: budget > 0 ? (actual > budget ? 'exceeded' : 'within') : 'no-budget',
+      source: manual ? 'manual' : budget > 0 ? 'system' : 'none',
+    };
+  }).filter((c) => c.budget > 0 || c.actual !== 0);
+
+  const monthRows = reports.map((r) => ({
+    month: r.month, label: r.label, budget: round2(r.totalBudget), actual: round2(r.totalActual),
+    variance: round2(r.variance), pct: r.pct === null ? null : round2(r.pct * 100), status: r.status, source: r.source,
+  }));
+
+  let yearly = null;
+  if (periodType === 'year') {
+    const y = B.yearReport(String(year), actuals, store, asOf);
+    yearly = {
+      year: y.year, budget: round2(y.yearlyBudget), source: y.source, systemBudget: round2(y.systemBudget),
+      manualBudget: y.manualBudget === null ? null : round2(y.manualBudget), actual: round2(y.ytdActual),
+      pct: y.pct === null ? null : round2(y.pct * 100), status: y.status,
+      // only meaningful when every month of the year had a budget, or management set a yearly figure
+      comparable: y.source === 'manual' || judged.length === months.length,
+    };
+  }
+
+  const label = periodType === 'year' ? String(year) : 'this quarter';
+  let headline;
+  if (status === 'no-budget') {
+    headline = 'No budget could be worked out for this period yet: there are not enough earlier expense records to base one on.';
+  } else if (status === 'exceeded') {
+    headline = `Spending went over budget ${label}: ${ghs(totalActual)} spent against a budget of ${ghs(totalBudget)} (${ghs(variance)} over, ${pctUsed.toFixed(0)}% used). Over budget in ${exceededMonths.length} of ${judged.length} month${judged.length === 1 ? '' : 's'}${exceededMonths.length ? ` (${exceededMonths.map((r) => r.label).join(', ')})` : ''}.`;
+  } else {
+    headline = `Spending stayed within budget ${label}: ${ghs(totalActual)} spent against a budget of ${ghs(totalBudget)} (${ghs(-variance)} to spare, ${pctUsed.toFixed(1)}% used).${exceededMonths.length ? ` Even so, ${exceededMonths.map((r) => r.label).join(', ')} went over on its own.` : ''}`;
+  }
+  const plain = status === 'no-budget'
+    ? headline
+    : `${headline} ${source === 'manual' ? 'The budget figures were set by management.' : source === 'mixed' ? 'Some budget figures were set by management; the rest are estimated from earlier spending.' : 'The budget was estimated from the company\'s own earlier spending, because no budget was set manually.'}`;
+
+  return {
+    available: true, status, source, headline, plain,
+    totalBudget, totalActual, variance, pctUsed, unjudgedActual,
+    monthsJudged: judged.length, monthsTotal: months.length,
+    exceededMonths: exceededMonths.map((r) => r.label),
+    months: monthRows, centres, yearly,
+    overspentCentres: centres.filter((c) => c.status === 'exceeded').sort((a, b) => b.variance - a.variance).map((c) => c.centre),
+  };
+}
+
 async function buildPeriodAnalysis({ AppData }, spec) {
   const { periodType, year, quarter, label, months, previousLabel, previousMonths, discountRateInfo } = spec;
   const endMonth = months[months.length - 1];
 
-  const [invoices, accounting, productionSources] = await Promise.all([
+  const [invoices, accounting, productionSources, budgetStore] = await Promise.all([
     loadSalesInvoices(AppData, endMonth),
     loadAccountingData(AppData),
     loadProductionSources(AppData),
+    loadBudgetStore(AppData),
   ]);
   const { ledger, assets } = accounting;
   const supply = supplyByMonth(productionSources);
@@ -1742,6 +1842,13 @@ async function buildPeriodAnalysis({ AppData }, spec) {
     }));
   }
 
+  let budget = { available: false };
+  try {
+    budget = computeBudgetSection({ ledger, store: budgetStore, months, periodType, year });
+  } catch (budgetError) {
+    console.warn('[quarterly-report] budget section skipped:', budgetError && budgetError.message);
+  }
+
   const analysis = {
     periodType,
     year,
@@ -1766,6 +1873,7 @@ async function buildPeriodAnalysis({ AppData }, spec) {
     bags,
     seasonality,
     collections,
+    budget,
     npv,
     outlook,
     discountRateInfo,
@@ -1824,4 +1932,5 @@ module.exports = {
   checkPeriodAvailability,
   ghs,
   computeBagsAnalysis,
+  computeBudgetSection,
 };

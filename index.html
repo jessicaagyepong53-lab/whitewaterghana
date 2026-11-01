@@ -49,12 +49,73 @@
       <button type="submit">Create Account</button>
     </form>
 
+
+    <section id="pin-panel" class="auth-panel" hidden>
+      <h3>Enter Sign-up PIN</h3>
+      <p class="muted" id="pin-info" style="margin-bottom:10px">A 6-digit PIN was sent to the company email. Ask a Manager or the CEO for it. Your account is only created once the PIN is entered.</p>
+      <form id="pin-form" class="auth-form auth-form-compact">
+        <label>6-digit PIN
+          <input type="text" name="pin" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required autocomplete="one-time-code">
+        </label>
+        <button type="submit">Confirm &amp; Create Account</button>
+        <button type="button" id="pin-resend" class="btn-secondary">Send a new PIN</button>
+        <button type="button" id="pin-back" class="btn-secondary">Back</button>
+      </form>
+    </section>
+
     <p id="auth-message" class="auth-message" aria-live="polite"></p>
 
     <p class="auth-switch">Already have an account sign in <a href="login.html">here</a>.</p>
   </section>
 </main>
 <script src="src/script.js?v=20261029a"></script>
+<script>
+/* Sign-up with PIN: the account is only created after the PIN sent to the company email is entered. */
+(function () {
+  var base = (typeof API_BASE !== 'undefined' && API_BASE) ? API_BASE : '';
+  var form = document.getElementById('register-form');
+  var pinPanel = document.getElementById('pin-panel');
+  var pinForm = document.getElementById('pin-form');
+  var msg = document.getElementById('auth-message');
+  var pending = null;
+
+  function say(text, ok) { msg.textContent = text || ''; msg.style.color = ok ? '#15803d' : '#b91c1c'; }
+  function api(path, body) {
+    return fetch(base + path, { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })
+      .then(function (r) { return r.json().catch(function () { return {}; }).then(function (d) { if (!r.ok) throw new Error(d.message || d.error || 'Something went wrong. Please try again.'); return d; }); });
+  }
+  function showPin(show) { form.hidden = show; pinPanel.hidden = !show; if (show) pinForm.pin.focus(); }
+  function requestPin(btn) {
+    if (btn) btn.disabled = true;
+    return api('/api/auth/register', pending).then(function (d) { say(d.message || 'PIN sent to the company email.', true); showPin(true); })
+      .catch(function (e) { say(e.message, false); })
+      .then(function () { if (btn) btn.disabled = false; });
+  }
+
+  /* Capture phase on document: runs before the old sign-up handler, which would create the account straight away. */
+  document.addEventListener('submit', function (ev) {
+    if (ev.target !== form) return;
+    ev.preventDefault(); ev.stopImmediatePropagation();
+    var f = form.elements;
+    var name = f.full_name.value.trim(), email = f.email.value.trim().toLowerCase(), role = f.role.value;
+    if (!name || !email || !role) { say('Please fill in every field.', false); return; }
+    if (f.password.value.length < 6) { say('Password must be at least 6 characters.', false); return; }
+    if (f.password.value !== f.confirm_password.value) { say('Passwords do not match.', false); return; }
+    pending = { name: name, email: email, role: role, password: f.password.value };
+    requestPin(form.querySelector('button[type="submit"]'));
+  }, true);
+
+  pinForm.addEventListener('submit', function (ev) {
+    ev.preventDefault();
+    var btn = pinForm.querySelector('button[type="submit"]'); btn.disabled = true;
+    api('/api/auth/register/verify', { email: pending.email, pin: pinForm.pin.value.replace(/\s+/g, '') })
+      .then(function () { pending = null; say('Account created. Taking you to sign in...', true); setTimeout(function () { window.location.href = 'login.html'; }, 1200); })
+      .catch(function (e) { say(e.message, false); btn.disabled = false; });
+  });
+  document.getElementById('pin-resend').addEventListener('click', function () { if (pending) requestPin(this); });
+  document.getElementById('pin-back').addEventListener('click', function () { pending = null; pinForm.reset(); say('', true); showPin(false); });
+})();
+</script>
 </body>
 </html>
 

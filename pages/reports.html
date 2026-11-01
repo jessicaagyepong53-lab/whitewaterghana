@@ -96,6 +96,7 @@
       <button class="tab-btn tab-active" data-tab="sales" onclick="switchTab('rep','sales')">Sales Reports</button>
       <button class="tab-btn" data-tab="financial" onclick="switchTab('rep','financial')">Financial Reports</button>
       <button class="tab-btn" data-tab="operations" onclick="switchTab('rep','operations')">Operations</button>
+      <button class="tab-btn" data-tab="budget" onclick="switchTab('rep','budget')">Budget</button>
     </div>
 
     <div id="rep-tab-sales" class="tab-panel tab-active">
@@ -149,35 +150,68 @@
     </div>
 
     <div id="rep-tab-operations" class="tab-panel">
-      <table class="data-table">
-        <thead><tr><th>Cost Centre</th><th>Budget</th><th>Actual</th><th>Variance</th><th>Status</th><th>Actions</th></tr></thead>
-        <tbody id="cost-centre-tbody"></tbody>
-      </table>
       <div class="metric-cards" id="ops-metric-cards"></div>
+    </div>
+
+    <div id="rep-tab-budget" class="tab-panel">
+      <div id="bud-root">
+        <div class="bud-toolbar">
+          <div>
+            <h3 style="margin:0">Budget</h3>
+            <p class="bud-muted" style="margin:2px 0 0">Estimated automatically from your recorded expenses. Set your own figure for any cost centre and it replaces the estimate.</p>
+          </div>
+          <div class="bud-month-pick">
+            <label for="bud-month">Month</label>
+            <input type="month" id="bud-month">
+            <button type="button" class="btn-secondary" id="bud-month-now">This month</button>
+          </div>
+        </div>
+
+        <div id="bud-banner"></div>
+        <section class="stats-row" id="bud-cards"></section>
+
+        <h3 class="bud-h">By cost centre</h3>
+        <table class="data-table">
+          <thead><tr><th>Cost Centre</th><th>Budget</th><th>Spent</th><th>Used</th><th>Status</th><th></th></tr></thead>
+          <tbody id="bud-centres-tbody"></tbody>
+        </table>
+
+        <h3 class="bud-h">Yearly budget</h3>
+        <section class="stats-row" id="bud-year-cards"></section>
+        <p class="bud-muted" id="bud-year-note" style="margin:6px 0 0"></p>
+
+        <h3 class="bud-h" id="bud-months-title">Month by month</h3>
+        <table class="data-table">
+          <thead><tr><th>Month</th><th>Budget</th><th>Spent</th><th>Over / under</th><th>Verdict</th></tr></thead>
+          <tbody id="bud-months-tbody"></tbody>
+        </table>
+
+        <div class="info-box bud-method">
+          <strong>How the estimate works</strong>
+          <p>For each cost centre the system averages the last 6 months of recorded expenses, limits one-off spikes, adds 10% headroom and rounds up. The yearly figure is the twelve monthly budgets added together. A month is judged once it has finished, against the budget that applied to it. The more months of expenses you record, the more accurate the estimate. A manual budget always overrides the estimate.</p>
+        </div>
+      </div>
     </div>
 
   </div>
 </main>
 
 <!-- Budget Edit Modal -->
-<div class="modal-backdrop" id="budget-modal" style="display:none">
+<div class="modal-backdrop" id="bud-modal" style="display:none">
   <div class="modal">
     <div class="modal-header">
-      <h3 id="budget-modal-title">Set Budget</h3>
-      <button class="modal-close" onclick="document.getElementById('budget-modal').style.display='none'">&times;</button>
+      <h3 id="bud-modal-title">Set Budget</h3>
+      <button type="button" class="modal-close" id="bud-modal-close" aria-label="Close">&times;</button>
     </div>
-    <form id="budget-form" class="modal-body">
-      <input type="hidden" id="budget-centre-key">
+    <form id="bud-form" class="modal-body">
+      <p id="bud-modal-hint" class="bud-muted" style="margin-top:0"></p>
       <div class="form-group">
-        <label>Cost Centre</label>
-        <input type="text" id="budget-centre-name" disabled>
-      </div>
-      <div class="form-group">
-        <label>Monthly Budget (GH₵)</label>
-        <input type="number" id="budget-amount" step="0.01" min="0" required placeholder="e.g. 5000">
+        <label id="bud-modal-label" for="bud-amount">Monthly budget (GH₵)</label>
+        <input type="number" id="bud-amount" step="0.01" min="0" placeholder="e.g. 5000">
       </div>
       <div class="form-actions">
-        <button type="button" class="btn-secondary" onclick="document.getElementById('budget-modal').style.display='none'">Cancel</button>
+        <button type="button" class="btn-secondary" id="bud-reset" style="margin-right:auto">Use system estimate</button>
+        <button type="button" class="btn-secondary" id="bud-cancel">Cancel</button>
         <button type="submit" class="btn-primary">Save Budget</button>
       </div>
     </form>
@@ -187,6 +221,8 @@
 <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/dist/chartjs-plugin-zoom.min.js"></script>
 <script src="../src/script.js?v=20261029a"></script>
+<script src="../src/budget-engine.js?v=20261031a"></script>
+<script src="../src/budget-ui.js?v=20261031a"></script>
 <script src="../src/conn-status.js?v=20261029a"></script>
 <script src="../src/assistant.js?v=20261029a"></script>
 <script src="../src/business-value-clock-widget.js"></script>
