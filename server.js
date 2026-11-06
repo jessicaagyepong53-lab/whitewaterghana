@@ -2359,6 +2359,8 @@ app.get('/api/auth/reset-password', (_req, res) => { res.json({ message: 'Use PO
    mailbox that already sends the reports). The person has to get that PIN from a
    Manager or the CEO and enter it. Until then no account exists.
    The PIN is random, lasts 15 minutes, allows 5 tries and is stored hashed. */
+// Company mailbox: sends the sign-up PIN and the reports, and receives them by default.
+const COMPANY_EMAIL = 'whitewaterwellscompanyltd@gmail.com';
 const SIGNUP_PENDING_KEY = 'ww_pending_signups_v1';
 const SIGNUP_PIN_TTL_MS = 15 * 60 * 1000;
 const SIGNUP_PIN_MAX_TRIES = 5;
@@ -2382,9 +2384,9 @@ async function clearPendingSignup(email) {
   await AppData.updateOne({ key: SIGNUP_PENDING_KEY }, { $unset: { [`data.${signupSlot(email)}`]: '' } });
 }
 async function sendSignupPinEmail({ name, email, role, pin }) {
-  const gmailUser = process.env.GMAIL_USER;
+  const gmailUser = process.env.GMAIL_USER || COMPANY_EMAIL;
   const gmailAppPassword = process.env.GMAIL_APP_PASSWORD;
-  const to = String(process.env.SIGNUP_PIN_EMAIL || gmailUser || '').trim();
+  const to = String(process.env.SIGNUP_PIN_EMAIL || COMPANY_EMAIL).trim();
   if (!gmailUser || !gmailAppPassword || !to) {
     throw createError(503, 'Sign-up is not available right now. Please contact a Manager or the CEO.');
   }

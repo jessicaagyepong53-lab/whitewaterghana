@@ -84,8 +84,13 @@ async function buildSignoff({ User }, generatedBy) {
   return { preparer, reviewer, dateText: formatSignoffDate(new Date()) };
 }
 
+// Company mailbox: sends the reports and, by default, receives them too.
+// A recipient saved via PUT /api/reports/quarterly/config always replaces this default.
+const COMPANY_EMAIL = 'whitewaterwellscompanyltd@gmail.com';
+const MAIL_SENDER = () => process.env.GMAIL_USER || COMPANY_EMAIL;
+
 function buildMailTransport() {
-  const gmailUser = process.env.GMAIL_USER;
+  const gmailUser = MAIL_SENDER();
   const gmailAppPassword = process.env.GMAIL_APP_PASSWORD;
   if (!gmailUser || !gmailAppPassword) {
     throw new Error('GMAIL_USER and GMAIL_APP_PASSWORD environment variables must be set to send quarterly reports.');
@@ -104,7 +109,8 @@ async function resolveRecipients(AppData) {
     .split(',')
     .map((e) => e.trim())
     .filter(Boolean);
-  return fromEnv;
+  if (fromEnv.length) return fromEnv;
+  return [COMPANY_EMAIL];
 }
 
 /* ── Record Vault archiving ───────────────────────────────────────────
@@ -238,6 +244,17 @@ async function updateVaultReportEmailStatus({ AppData, broadcastRealtimeUpdate }
   }
 }
 
+// Saving to the Record Vault must never stop a report from being sent, and a
+// failed save must never be hidden. Returns the vault record, or null if the save failed.
+async function safeArchive(ctx, args) {
+  try {
+    return await archiveReportToVault(ctx, args);
+  } catch (error) {
+    console.error('[Reports] Record Vault save failed:', error && error.message ? error.message : error);
+    return null;
+  }
+}
+
 function buildEmailBody(analysis, kind) {
   const n = analysis.narrative || {};
   const lines = [
@@ -264,7 +281,7 @@ function buildEmailBody(analysis, kind) {
   return lines.join('\n');
 }
 
-async function generateAndSendQuarterlyReport(deps, { year, quarter, dryRun = false, generatedBy = null }) {
+async function generateAndSendQuarterlyReport(deps, { year, quarter, dryRun = false, generatedBy = null, sendEmail = true }) {
   const { AppData, ProductionBatch, User, nowIso, getGridFSBucket, broadcastRealtimeUpdate } = deps;
   const discountRateInfo = await resolveDiscountRate({ AppData, nowIso });
   const analysis = await buildQuarterlyAnalysis({ AppData, ProductionBatch }, { year, quarter, discountRateInfo });
@@ -284,7 +301,7 @@ async function generateAndSendQuarterlyReport(deps, { year, quarter, dryRun = fa
   // Archive first — this is the safety net, so it happens before we even
   // attempt to send mail, and its success does not depend on the email
   // step below succeeding.
-  const vaultRecord = await archiveReportToVault({ AppData, getGridFSBucket, broadcastRealtimeUpdate, nowIso }, {
+  const vaultRecord = await safeArchive({ AppData, getGridFSBucket, broadcastRealtimeUpdate, nowIso }, {
     pdfBuffer,
     fileName: `WWW-Quarterly-Report-${analysis.year}-Q${analysis.quarter}.pdf`,
     category: 'Quarterly Report',
@@ -292,6 +309,10 @@ async function generateAndSendQuarterlyReport(deps, { year, quarter, dryRun = fa
     year: analysis.year,
     summary: { revenue: analysis.revenue.totalRevenue, netProfit: analysis.profitRoi.netProfit },
   });
+
+  if (!sendEmail) {
+    return { analysis, pdfBuffer, saved: !!vaultRecord, emailed: false, recipients: [], emailError: null };
+  }
 
   let recipients = [];
   let emailError = null;
@@ -306,7 +327,7 @@ async function generateAndSendQuarterlyReport(deps, { year, quarter, dryRun = fa
     const emailText = buildEmailBody(analysis, 'quarterly');
 
     await transport.sendMail({
-      from: `"White Water Wells Reports" <${process.env.GMAIL_USER}>`,
+      from: `"White Water Wells Reports" <${MAIL_SENDER()}>`,
       to: recipients.join(', '),
       subject,
       text: emailText,
@@ -329,14 +350,11 @@ async function generateAndSendQuarterlyReport(deps, { year, quarter, dryRun = fa
     });
   }
 
-  if (emailError) {
-    throw new Error(emailError);
-  }
-
-  return { analysis, pdfBuffer, emailed: true, recipients };
+  // A failed send is reported, not thrown: the report is already saved above.
+  return { analysis, pdfBuffer, saved: !!vaultRecord, emailed: !emailError, recipients, emailError };
 }
 
-async function generateAndSendAnnualReport(deps, { year, dryRun = false, generatedBy = null }) {
+async function generateAndSendAnnualReport(deps, { year, dryRun = false, generatedBy = null, sendEmail = true }) {
   const { AppData, ProductionBatch, User, nowIso, getGridFSBucket, broadcastRealtimeUpdate } = deps;
   const discountRateInfo = await resolveDiscountRate({ AppData, nowIso });
   const analysis = await buildAnnualAnalysis({ AppData, ProductionBatch }, { year, discountRateInfo });
@@ -353,7 +371,7 @@ async function generateAndSendAnnualReport(deps, { year, dryRun = false, generat
     return { analysis, pdfBuffer, emailed: false, recipients: [] };
   }
 
-  const vaultRecord = await archiveReportToVault({ AppData, getGridFSBucket, broadcastRealtimeUpdate, nowIso }, {
+  const vaultRecord = await safeArchive({ AppData, getGridFSBucket, broadcastRealtimeUpdate, nowIso }, {
     pdfBuffer,
     fileName: `WWW-Annual-Report-${analysis.year}.pdf`,
     category: 'Annual Report',
@@ -361,6 +379,10 @@ async function generateAndSendAnnualReport(deps, { year, dryRun = false, generat
     year: analysis.year,
     summary: { revenue: analysis.revenue.totalRevenue, netProfit: analysis.profitRoi.netProfit },
   });
+
+  if (!sendEmail) {
+    return { analysis, pdfBuffer, saved: !!vaultRecord, emailed: false, recipients: [], emailError: null };
+  }
 
   let recipients = [];
   let emailError = null;
@@ -375,7 +397,7 @@ async function generateAndSendAnnualReport(deps, { year, dryRun = false, generat
     const emailText = buildEmailBody(analysis, 'annual');
 
     await transport.sendMail({
-      from: `"White Water Wells Reports" <${process.env.GMAIL_USER}>`,
+      from: `"White Water Wells Reports" <${MAIL_SENDER()}>`,
       to: recipients.join(', '),
       subject,
       text: emailText,
@@ -398,11 +420,8 @@ async function generateAndSendAnnualReport(deps, { year, dryRun = false, generat
     });
   }
 
-  if (emailError) {
-    throw new Error(emailError);
-  }
-
-  return { analysis, pdfBuffer, emailed: true, recipients };
+  // A failed send is reported, not thrown: the report is already saved above.
+  return { analysis, pdfBuffer, saved: !!vaultRecord, emailed: !emailError, recipients, emailError };
 }
 
 function mountQuarterlyReportRoutes(app, deps) {
@@ -520,6 +539,30 @@ function mountQuarterlyReportRoutes(app, deps) {
     return false;
   }
 
+  // One place that answers send/save requests honestly: saved? emailed? why not?
+  async function respondWithReportResult(req, res, result, kind, sendRequested) {
+    const label = result.analysis.label;
+    if (!result.saved) {
+      const msg = `The ${label} report was generated but could not be saved to the Record Vault.${result.emailed ? ' It was emailed.' : ''}`;
+      await logReportActivity(req, 'create', label, `${kind} report generated, vault save failed`);
+      res.status(result.emailed ? 200 : 500).json({ ok: !!result.emailed, saved: false, emailed: !!result.emailed, label, recipients: result.recipients, message: msg, error: msg });
+      return;
+    }
+    if (!sendRequested) {
+      await logReportActivity(req, 'create', label, `${kind} report saved to the Record Vault (not emailed)`);
+      res.json({ ok: true, saved: true, emailed: false, label, message: `${label} report saved to the Record Vault.` });
+      return;
+    }
+    if (result.emailed) {
+      await logReportActivity(req, 'create', label, `${kind} report saved and sent by email`);
+      res.json({ ok: true, saved: true, emailed: true, label, recipients: result.recipients });
+      return;
+    }
+    const msg = `The ${label} report was saved to the Record Vault, but the email could not be sent: ${result.emailError}`;
+    await logReportActivity(req, 'create', label, `${kind} report saved; email failed`);
+    res.status(502).json({ ok: false, code: 'EMAIL_FAILED', saved: true, emailed: false, label, recipients: result.recipients, message: msg, error: msg });
+  }
+
   app.get('/api/reports/quarterly/preview', ...authGuards, async (req, res, next) => {
     try {
       const parsed = parseQuarterParams(req.query);
@@ -541,8 +584,7 @@ function mountQuarterlyReportRoutes(app, deps) {
       const { year, quarter } = parsed;
       if (respondIfNotAvailable(res, { periodType: 'quarter', year, quarter })) return;
       const result = await generateAndSendQuarterlyReport(deps, { year, quarter, dryRun: false, generatedBy: req.user });
-      await logReportActivity(req, 'create', result.analysis.label, 'quarterly report sent by email');
-      res.json({ ok: true, label: result.analysis.label, recipients: result.recipients });
+      await respondWithReportResult(req, res, result, 'quarterly', true);
     } catch (error) {
       if (respondKnownError(res, error)) return;
       if (error && error.message && !error.status) { next(createError(400, error.message)); return; }
@@ -571,8 +613,38 @@ function mountQuarterlyReportRoutes(app, deps) {
       const { year } = parsed;
       if (respondIfNotAvailable(res, { periodType: 'year', year })) return;
       const result = await generateAndSendAnnualReport(deps, { year, dryRun: false, generatedBy: req.user });
-      await logReportActivity(req, 'create', result.analysis.label, 'annual report sent by email');
-      res.json({ ok: true, label: result.analysis.label, recipients: result.recipients });
+      await respondWithReportResult(req, res, result, 'annual', true);
+    } catch (error) {
+      if (respondKnownError(res, error)) return;
+      if (error && error.message && !error.status) { next(createError(400, error.message)); return; }
+      next(error);
+    }
+  });
+
+  // Save only: generates the PDF and stores it in the Record Vault without emailing it.
+  app.post('/api/reports/quarterly/save', ...authGuards, async (req, res, next) => {
+    try {
+      const parsed = parseQuarterParams(req.body);
+      if (parsed.error) { res.status(400).json({ ok: false, code: 'BAD_INPUT', message: parsed.error }); return; }
+      const { year, quarter } = parsed;
+      if (respondIfNotAvailable(res, { periodType: 'quarter', year, quarter })) return;
+      const result = await generateAndSendQuarterlyReport(deps, { year, quarter, dryRun: false, sendEmail: false, generatedBy: req.user });
+      await respondWithReportResult(req, res, result, 'quarterly', false);
+    } catch (error) {
+      if (respondKnownError(res, error)) return;
+      if (error && error.message && !error.status) { next(createError(400, error.message)); return; }
+      next(error);
+    }
+  });
+
+  app.post('/api/reports/annual/save', ...authGuards, async (req, res, next) => {
+    try {
+      const parsed = parseYearParam(req.body);
+      if (parsed.error) { res.status(400).json({ ok: false, code: 'BAD_INPUT', message: parsed.error }); return; }
+      const { year } = parsed;
+      if (respondIfNotAvailable(res, { periodType: 'year', year })) return;
+      const result = await generateAndSendAnnualReport(deps, { year, dryRun: false, sendEmail: false, generatedBy: req.user });
+      await respondWithReportResult(req, res, result, 'annual', false);
     } catch (error) {
       if (respondKnownError(res, error)) return;
       if (error && error.message && !error.status) { next(createError(400, error.message)); return; }
@@ -611,7 +683,8 @@ function mountQuarterlyReportRoutes(app, deps) {
         const { year, quarter } = quarterEndingToday(new Date());
         console.log(`[QuarterlyReport] Auto-sending report for ${quarterLabel(year, quarter)}...`);
         const result = await generateAndSendQuarterlyReport(deps, { year, quarter, dryRun: false });
-        console.log(`[QuarterlyReport] Sent ${result.analysis.label} to: ${result.recipients.join(', ')}`);
+        if (result.emailed) console.log(`[QuarterlyReport] Sent ${result.analysis.label} to: ${result.recipients.join(', ')}`);
+        else console.error(`[QuarterlyReport] ${result.analysis.label} ${result.saved ? 'saved to the Record Vault' : 'NOT saved'}, but email failed: ${result.emailError}`);
       } catch (error) {
         console.error('[QuarterlyReport] Automatic send failed:', error && error.message ? error.message : error);
       }
@@ -629,7 +702,8 @@ function mountQuarterlyReportRoutes(app, deps) {
         const { year } = justCompletedYear(new Date());
         console.log(`[AnnualReport] Auto-sending report for ${yearLabel(year)}...`);
         const result = await generateAndSendAnnualReport(deps, { year, dryRun: false });
-        console.log(`[AnnualReport] Sent ${result.analysis.label} to: ${result.recipients.join(', ')}`);
+        if (result.emailed) console.log(`[AnnualReport] Sent ${result.analysis.label} to: ${result.recipients.join(', ')}`);
+        else console.error(`[AnnualReport] ${result.analysis.label} ${result.saved ? 'saved to the Record Vault' : 'NOT saved'}, but email failed: ${result.emailError}`);
       } catch (error) {
         console.error('[AnnualReport] Automatic send failed:', error && error.message ? error.message : error);
       }
