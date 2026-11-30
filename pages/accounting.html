@@ -500,6 +500,36 @@
             <button class="slip-btn slip-btn-reset" onclick="resetSlip()">
               <i class="fa-solid fa-rotate-left"></i> Reset
             </button>
+            <button class="slip-btn slip-btn-reset" type="button" onclick="prToggleSettings()">
+              <i class="fa-solid fa-sliders"></i> Payroll Settings
+            </button>
+          </div>
+        </div>
+
+        <div id="pr-tools">
+          <style>@media print { #pr-tools { display: none !important; } }</style>
+          <div id="pr-status" role="status" aria-live="polite" style="margin:10px 0;padding:10px 14px;border-radius:8px;background:#eef2ff;color:#1e3a8a;font-size:14px">Loading payroll settings…</div>
+          <div id="pr-employer-note" style="margin:0 0 10px;font-size:13px;color:#475569"></div>
+          <div id="pr-settings-panel" hidden style="border:1px solid #cbd5e1;border-radius:10px;padding:16px;margin-bottom:16px;background:#fff">
+            <h3 style="margin:0 0 4px">Payroll Settings</h3>
+            <p style="margin:0 0 12px;font-size:13px;color:#475569">Enter the rates your accountant gives you. Every salary slip is calculated from these values.</p>
+            <div style="display:flex;gap:12px;flex-wrap:wrap;margin-bottom:12px">
+              <label>SSNIT employee rate (%)<br><input id="pr-s-emp-rate" type="number" min="0" max="100" step="0.01" style="width:120px"></label>
+              <label>SSNIT employer rate (%)<br><input id="pr-s-er-rate" type="number" min="0" max="100" step="0.01" style="width:120px"></label>
+              <label>SSNIT is calculated on<br>
+                <select id="pr-s-base"><option value="basic">Basic salary only</option><option value="gross">Basic + overtime + extra earnings</option></select></label>
+            </div>
+            <div style="margin-bottom:12px"><strong style="font-size:13px">Allowances that are taxable (counted for PAYE):</strong><br>
+              <label><input type="checkbox" id="pr-s-tax-transport"> Transport</label>&nbsp;
+              <label><input type="checkbox" id="pr-s-tax-housing"> Housing</label>&nbsp;
+              <label><input type="checkbox" id="pr-s-tax-professional"> Professional</label>&nbsp;
+              <label><input type="checkbox" id="pr-s-tax-other"> Other (rows added with "Add row")</label>
+            </div>
+            <strong style="font-size:13px">PAYE bands (monthly)</strong>
+            <p style="margin:2px 0 8px;font-size:12px;color:#64748b">For each band, enter how much income it covers and its tax rate. The last band covers all remaining income.</p>
+            <table id="pr-band-table" style="border-collapse:collapse;margin-bottom:8px"></table>
+            <button type="button" class="slip-btn slip-btn-reset" onclick="prAddBand()">+ Add band</button>
+            <button type="button" class="slip-btn slip-btn-primary" onclick="prSaveSettings()">Save Settings</button>
           </div>
         </div>
 
@@ -664,8 +694,13 @@
             <tr class="slip-col-hdr"><td>Description</td><td class="col-rate">Rate</td><td class="col-amt">Amount (GH₵)</td></tr>
             <tr class="slip-data-row" data-ssnit="1">
               <td>SSNIT Contribution</td>
-              <td class="col-rate"><input class="rate-input" id="d-ssnit-rate" type="number" min="0" max="100" step="0.01" value="5.5" oninput="slipRecalc()">%</td>
+              <td class="col-rate"><input class="rate-input" id="d-ssnit-rate" type="number" readonly tabindex="-1" title="Set in Payroll Settings" style="background:transparent;border:none">%</td>
               <td class="col-amt slip-calc deduct-amt" id="d-ssnit-amt">0.00</td>
+            </tr>
+            <tr class="slip-data-row" data-paye="1">
+              <td>PAYE (Income Tax)</td>
+              <td class="col-rate">&mdash;</td>
+              <td class="col-amt slip-calc deduct-amt" id="d-paye-amt">0.00</td>
             </tr>
             <tr class="slip-data-row">
               <td>Loan Repayment</td>
@@ -678,7 +713,6 @@
                   <button class="slip-add-row-btn" onclick="toggleSlipMenu(this)"><i class="fa-solid fa-plus"></i> Add row</button>
                   <div class="slip-add-menu">
                     <div class="slip-dd-label">Deductions</div>
-                    <div class="slip-dd-item" onclick="pickSlipRow('deductions','Income Tax')">&nbsp;Income Tax</div>
                     <div class="slip-dd-item" onclick="pickSlipRow('deductions','Union Fee')">&nbsp;Union Fee</div>
                     <div class="slip-dd-item" onclick="pickSlipRow('deductions','Advance Recovery')">&nbsp;Advance Recovery</div>
                     <div class="slip-dd-item" onclick="pickSlipRow('deductions','Absence / Late Deduction')">&nbsp;Absence / Late Deduction</div>
@@ -1039,7 +1073,7 @@
   // Holds the salary record currently being edited (null when creating a new slip)
   let _editingSalaryRecord = null;
 
-  function saveSlipToRecords() {
+  async function saveSlipToRecords() {
     const empName = (document.getElementById('emp-name') || {}).value?.trim();
     if (!empName) { alert('Please enter the employee name before saving.'); return; }
 
@@ -1058,9 +1092,10 @@
 
     const gross      = sumAmt('slip-table-earnings');
     const allowances = sumAmt('slip-table-allowances');
-    const ssnit      = gross * fv('d-ssnit-rate') / 100;
-    const deductions = ssnit + sumAmt('slip-table-deductions');
-    const net        = Math.max(0, gross + allowances - deductions);
+    const calc = await slipCalcNow();   // SSNIT and PAYE are worked out on the server
+    if (!calc) return;
+    const deductions = calc.totalDeductions;
+    const net        = calc.netPay;
 
     if (net === 0) { alert('Net pay is zero — please fill in the salary values before saving.'); return; }
 
@@ -1107,6 +1142,7 @@
       allowances: collectSlipRows('slip-table-allowances'),
       deductions: collectSlipRows('slip-table-deductions'),
       gross, totalAllowances: allowances, totalDeductions: deductions, net,
+      paye: calc.paye, employeeSsnit: calc.employeeSsnit, employerSsnit: calc.employerSsnit, taxableIncome: calc.taxableIncome,
     };
 
     const today = new Date();
@@ -1280,58 +1316,167 @@
     if (el) el.textContent = p.trim() || '—';
   }
 
-  function slipRecalc() {
-    const fmt  = n => Number(n).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-    const fv   = id => parseFloat((document.getElementById(id)||{}).value) || 0;
+  // ── Payroll: figures come from the server (settings entered by a manager) ──
+  function prState() { return (window.__prState = window.__prState || { seq: 0, timer: null, ready: false }); }
+
+  function slipLocalTotals() {
+    const fv = id => parseFloat((document.getElementById(id) || {}).value) || 0;
     const sumAmtInputs = tableId => {
       let t = 0;
-      document.querySelectorAll('#' + tableId + ' .slip-data-row .amt-input').forEach(i => { t += parseFloat(i.value)||0; });
+      document.querySelectorAll('#' + tableId + ' .slip-data-row .amt-input').forEach(i => { t += parseFloat(i.value) || 0; });
       return t;
     };
-
-    // Helper: apply rate-calc to custom rows in a table; returns sum of rate-calc amounts
-    const applyRates = (tableId, base, isDeduct) => {
-      let rateSum = 0;
+    // Custom rows that use a % rate are worked out from a base amount
+    const applyRates = (tableId, base) => {
       document.querySelectorAll('#' + tableId + ' .slip-custom-row').forEach(row => {
         const rInp = row.querySelector('.rate-text-input');
         const aInp = row.querySelector('.amt-input');
         if (!aInp) return;
         if (rInp && rInp.value !== '' && parseFloat(rInp.value) > 0) {
-          const calc = base * (parseFloat(rInp.value)||0) / 100;
-          aInp.value    = calc.toFixed(2);
+          aInp.value = (base * (parseFloat(rInp.value) || 0) / 100).toFixed(2);
           aInp.readOnly = true;
-          rateSum += calc;
-        } else {
-          aInp.readOnly = false;
-        }
+        } else { aInp.readOnly = false; }
       });
-      return rateSum;
     };
-
-    // ── Earnings ────────────────────────────────────────────────
-    const fixedGross = fv('e-basic') + fv('e-overtime');
-    applyRates('slip-table-earnings', fixedGross, false);
+    const basic = fv('e-basic'), overtime = fv('e-overtime');
+    applyRates('slip-table-earnings', basic + overtime);
     const gross = sumAmtInputs('slip-table-earnings');
-
-    // ── Allowances ──────────────────────────────────────────────
-    applyRates('slip-table-allowances', gross, false);
+    applyRates('slip-table-allowances', gross);
     const allowances = sumAmtInputs('slip-table-allowances');
-
-    // ── Deductions ──────────────────────────────────────────────
-    const ssnitRate  = fv('d-ssnit-rate');
-    const ssnit      = gross * ssnitRate / 100;
-    applyRates('slip-table-deductions', gross, true);
-    const manualDed  = sumAmtInputs('slip-table-deductions');
-    const deductions = ssnit + manualDed;
-
-    const net = gross + allowances - deductions;
-    const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = fmt(val); };
-    set('t-gross',      gross);
-    set('t-allowances', allowances);
-    set('d-ssnit-amt',  ssnit);
-    set('t-deductions', deductions);
-    set('t-netpay',     net < 0 ? 0 : net);
+    applyRates('slip-table-deductions', gross);
+    const manualDed = sumAmtInputs('slip-table-deductions'); // loan + any rows added with "Add row"
+    const named = fv('a-transport') + fv('a-housing') + fv('a-professional');
+    return {
+      gross, allowances, manualDed,
+      payload: {
+        basic, overtime,
+        extraEarnings: Math.max(0, gross - basic - overtime),
+        allowances: { transport: fv('a-transport'), housing: fv('a-housing'), professional: fv('a-professional') },
+        otherAllowances: Math.max(0, allowances - named),
+        otherDeductions: manualDed
+      }
+    };
   }
+
+  function prApi(method, path, body) {
+    const base = (typeof API_BASE !== 'undefined' && API_BASE) ? API_BASE : '';
+    return fetch(base + path, {
+      method, credentials: 'include',
+      headers: { 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined
+    }).then(r => r.json().catch(() => ({})).then(d => {
+      if (!r.ok) throw new Error(d.message || d.error || 'Something went wrong. Please try again.');
+      return d;
+    }));
+  }
+  function prSay(text, ok) {
+    const el = document.getElementById('pr-status');
+    if (!el) return;
+    el.textContent = text;
+    el.style.background = ok ? '#dcfce7' : '#fee2e2';
+    el.style.color = ok ? '#14532d' : '#7f1d1d';
+  }
+  function prShow(r) {
+    const fmt = n => Number(n).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    const rate = document.getElementById('d-ssnit-rate');
+    if (rate) rate.value = r.ssnitEmployeeRate;
+    set('d-ssnit-amt', fmt(r.employeeSsnit));
+    set('d-paye-amt', fmt(r.paye));
+    set('t-deductions', fmt(r.totalDeductions));
+    set('t-netpay', fmt(r.netPay));
+    set('pr-employer-note', 'Employer SSNIT (paid by the company, not deducted from the employee): GH\u20b5 ' + fmt(r.employerSsnit) +
+      ' \u00b7 Total cost to company: GH\u20b5 ' + fmt(r.employerCost) + ' \u00b7 Taxable income: GH\u20b5 ' + fmt(r.taxableIncome));
+  }
+
+  function slipRecalc() {
+    const fmt = n => Number(n).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+    const t = slipLocalTotals();
+    set('t-gross', fmt(t.gross));
+    set('t-allowances', fmt(t.allowances));
+    const st = prState();
+    clearTimeout(st.timer);
+    st.timer = setTimeout(async () => {
+      const seq = ++st.seq;
+      try {
+        const d = await prApi('POST', '/api/payroll/calculate', t.payload);
+        if (seq !== st.seq) return;
+        st.ready = true; prShow(d.result);
+        if (d.result.deductionsExceedPay) prSay('Warning: deductions are larger than pay, so net pay is shown as 0.00. Please check the deductions.', false);
+        else prSay('Calculated from the current payroll settings.', true);
+      } catch (e) {
+        if (seq !== st.seq) return;
+        ['d-ssnit-amt', 'd-paye-amt', 't-deductions', 't-netpay'].forEach(id => set(id, '\u2014'));
+        prSay(e.message, false);
+      }
+    }, 250);
+  }
+
+  // Used when saving: always recalculates on the server right now
+  async function slipCalcNow() {
+    const t = slipLocalTotals();
+    try {
+      const d = await prApi('POST', '/api/payroll/calculate', t.payload);
+      prShow(d.result);
+      return d.result;
+    } catch (e) {
+      prSay(e.message, false);
+      alert('Could not calculate payroll: ' + e.message);
+      return null;
+    }
+  }
+
+  // ── Payroll Settings panel (CEO / Manager) ───────────────────
+  function prToggleSettings() { const p = document.getElementById('pr-settings-panel'); p.hidden = !p.hidden; }
+  function prRenderBands(bands) {
+    const t = document.getElementById('pr-band-table');
+    t.innerHTML = '';
+    const head = t.insertRow();
+    ['Band', 'Income covered (GH\u20b5)', 'Tax rate (%)', ''].forEach(h => { const c = head.insertCell(); c.textContent = h; c.style.cssText = 'font-size:12px;padding:2px 8px;color:#64748b'; });
+    bands.forEach((b, i) => {
+      const last = i === bands.length - 1, row = t.insertRow();
+      row.insertCell().textContent = last ? (i + 1) + ' (remainder)' : String(i + 1);
+      const w = row.insertCell(), r = row.insertCell(), x = row.insertCell();
+      if (last) { w.textContent = 'All remaining income'; }
+      else { const inp = document.createElement('input'); inp.type = 'number'; inp.min = '0'; inp.step = '0.01'; inp.className = 'pr-band-width'; inp.value = b.width == null ? '' : b.width; inp.style.width = '140px'; w.appendChild(inp); }
+      const rin = document.createElement('input'); rin.type = 'number'; rin.min = '0'; rin.max = '100'; rin.step = '0.01'; rin.className = 'pr-band-rate'; rin.value = b.rate == null ? '' : b.rate; rin.style.width = '90px'; r.appendChild(rin);
+      if (bands.length > 1) { const rm = document.createElement('button'); rm.type = 'button'; rm.textContent = 'Remove'; rm.onclick = () => { const cur = prReadBands(); cur.splice(i, 1); prRenderBands(cur); }; x.appendChild(rm); }
+      Array.from(row.cells).forEach(c => { c.style.padding = '2px 8px'; });
+    });
+  }
+  function prReadBands() {
+    const widths = Array.from(document.querySelectorAll('.pr-band-width')), rates = Array.from(document.querySelectorAll('.pr-band-rate'));
+    return rates.map((r, i) => ({ width: widths[i] ? widths[i].value : null, rate: r.value }));
+  }
+  function prAddBand() { prRenderBands([...prReadBands(), { width: '', rate: '' }]); }
+  function prFill(s) {
+    const g = id => document.getElementById(id);
+    g('pr-s-emp-rate').value = s ? s.ssnit.employeeRate : '';
+    g('pr-s-er-rate').value = s ? s.ssnit.employerRate : '';
+    g('pr-s-base').value = s ? s.ssnit.base : 'basic';
+    ['transport', 'housing', 'professional', 'other'].forEach(k => { g('pr-s-tax-' + k).checked = !!(s && s.taxableAllowances[k]); });
+    prRenderBands(s ? s.payeBands : [{ width: '', rate: '' }]);
+  }
+  async function prSaveSettings() {
+    const g = id => document.getElementById(id);
+    const bands = prReadBands().map((b, i, arr) => ({ width: i === arr.length - 1 ? null : b.width, rate: b.rate }));
+    if (g('pr-s-emp-rate').value === '' || g('pr-s-er-rate').value === '') { prSay('Enter both SSNIT rates before saving.', false); return; }
+    const body = {
+      ssnit: { employeeRate: g('pr-s-emp-rate').value, employerRate: g('pr-s-er-rate').value, base: g('pr-s-base').value },
+      taxableAllowances: { transport: g('pr-s-tax-transport').checked, housing: g('pr-s-tax-housing').checked, professional: g('pr-s-tax-professional').checked, other: g('pr-s-tax-other').checked },
+      payeBands: bands
+    };
+    try { await prApi('PUT', '/api/payroll/settings', body); g('pr-settings-panel').hidden = true; prSay('Payroll settings saved.', true); slipRecalc(); }
+    catch (e) { prSay(e.message, false); }
+  }
+  (async function prLoadSettings() {
+    try {
+      const d = await prApi('GET', '/api/payroll/settings');
+      prFill(d.settings);
+      if (!d.settings) { prSay('Payroll settings are not set up yet. Enter the SSNIT rates and PAYE bands below, then save.', false); document.getElementById('pr-settings-panel').hidden = false; }
+    } catch (e) { prSay(e.message, false); }
+  })();
 
   function addSlipRow(section, noFocus, description) {
     const tableId  = section === 'earnings'   ? 'slip-table-earnings'
@@ -1478,7 +1623,7 @@
     const dept = document.getElementById('emp-dept');
     if (dept) dept.selectedIndex = 0;
     const ssnit = document.getElementById('d-ssnit-rate');
-    if (ssnit) ssnit.value = '5.5';
+    if (ssnit) ssnit.value = '';
     const moSel = document.getElementById('emp-period-month');
     const yrSel = document.getElementById('emp-period-year');
     if (moSel) moSel.value = months[now.getMonth()];

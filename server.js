@@ -3698,6 +3698,11 @@ function collectSuggestionLists(docs) {
 let suggestionCache = { at: 0, value: null };
 // Live currency rates for the Multi-Currency tab (Accounting page)
 require('./server/fx-rates').mountFxRoutes(app, { ensureAuthenticated });
+// Payroll: settings-driven SSNIT/PAYE calculation and saved payslips
+require('./server/payroll').mountPayrollRoutes(app, {
+  ensureAuthenticated, ensureRole, AppData, createError, logActivity, nowIso,
+  broadcastRealtimeUpdate: (payload) => broadcastRealtimeUpdate(payload),
+});
 app.get('/api/suggestions', ensureAuthenticated, async (req, res, next) => {
   try {
     if (suggestionCache.value && Date.now() - suggestionCache.at < 10000) return res.json(suggestionCache.value);
