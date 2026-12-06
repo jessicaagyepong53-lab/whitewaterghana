@@ -32,6 +32,15 @@ const API_BASE = (function resolveApiBase() {
 		return '';
 	}
 })();
+const syncFetch = window.fetch.bind(window);
+window.fetch = function (input, init) {
+  let token = '';
+  try { token = sessionStorage.getItem('ww_auth_token') || ''; } catch (_e) {}
+  if (!token) return syncFetch(input, init);
+  const headers = new Headers((init && init.headers) || (input instanceof Request ? input.headers : undefined));
+  if (!headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + token);
+  return syncFetch(input, Object.assign({}, init, { headers }));
+};
 const out = document.getElementById('out');
 function log(html) { out.innerHTML += html + '<br>'; }
 function ok(msg) { log('<span class="ok">✓ ' + msg + '</span>'); }

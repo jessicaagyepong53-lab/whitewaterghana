@@ -44,19 +44,21 @@ const LAST_DATA_UPDATE_KEY = 'ww_last_data_update';
 // never gets stored or never gets sent back, and /api/auth/me instantly
 // reports "not signed in" right after a successful login. To make login
 // work regardless of any browser's cookie policy, the server also returns
-// the session token in the login/register response body. It's stored here
-// and every fetch() call below automatically gets it attached as a Bearer
-// token, which isn't subject to cookie rules at all. Storage is per-page
-// origin scoped by the browser already (localStorage), so nothing extra
-// is needed there.
+// the session token in the login/register response body. It's stored in
+// sessionStorage so closing this browser tab discards its bearer token.
 const AUTH_TOKEN_KEY = 'ww_auth_token';
+const OPS_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const OPS_SESSION_WARNING_MS = 60 * 1000;
+const OPS_SESSION_HEARTBEAT_INTERVAL_MS = 5 * 60 * 1000;
+try { localStorage.removeItem(AUTH_TOKEN_KEY); } catch (_e) { /* ignore */ }
+
 function getAuthToken() {
-	try { return localStorage.getItem(AUTH_TOKEN_KEY) || ''; } catch (_e) { return ''; }
+	try { return sessionStorage.getItem(AUTH_TOKEN_KEY) || ''; } catch (_e) { return ''; }
 }
 function setAuthToken(token) {
 	try {
-		if (token) localStorage.setItem(AUTH_TOKEN_KEY, token);
-		else localStorage.removeItem(AUTH_TOKEN_KEY);
+		if (token) sessionStorage.setItem(AUTH_TOKEN_KEY, token);
+		else sessionStorage.removeItem(AUTH_TOKEN_KEY);
 	} catch (_e) { /* ignore */ }
 }
 (function patchFetchWithAuthToken() {
@@ -73,6 +75,146 @@ function setAuthToken(token) {
 	patchedFetch.__wwAuthPatched = true;
 	window.fetch = patchedFetch;
 })();
+
+function initOpsSessionTimeout() {
+	if (!document.body.classList.contains('ops-page') || !getAuthToken()) return;
+
+	let lastActivityAt = Date.now();
+	let lastHeartbeatAt = lastActivityAt;
+	let heartbeatInFlight = false;
+	let loggingOut = false;
+	let warningOverlay = null;
+	let warningInterval = null;
+	let sessionTimer = null;
+
+	function dismissSessionWarning() {
+		if (warningInterval) {
+			window.clearInterval(warningInterval);
+			warningInterval = null;
+		}
+		if (warningOverlay) {
+			warningOverlay.remove();
+			warningOverlay = null;
+		}
+	}
+
+	function showSessionWarning() {
+		if (warningOverlay) return;
+		warningOverlay = document.createElement('div');
+		warningOverlay.className = 'modal-backdrop';
+		warningOverlay.innerHTML = `
+			<section class="modal" role="alertdialog" aria-modal="true" aria-labelledby="ww-session-warning-title" aria-describedby="ww-session-warning-message">
+				<header class="modal-header"><h3 id="ww-session-warning-title">Still there?</h3></header>
+				<div class="modal-body">
+					<p id="ww-session-warning-message">You will be signed out in <strong data-session-countdown></strong> due to inactivity.</p>
+					<div style="display:flex;justify-content:flex-end;gap:10px">
+						<button type="button" class="btn-secondary" data-session-signout>Sign out now</button>
+						<button type="button" class="btn-primary" data-session-stay>Stay signed in</button>
+					</div>
+				</div>
+			</section>
+		`;
+		document.body.appendChild(warningOverlay);
+		const countdown = warningOverlay.querySelector('[data-session-countdown]');
+		const updateCountdown = () => {
+			const remaining = Math.max(0, Math.ceil((lastActivityAt + OPS_SESSION_IDLE_TIMEOUT_MS - Date.now()) / 1000));
+			if (countdown) countdown.textContent = `${remaining} second${remaining === 1 ? '' : 's'}`;
+		};
+		updateCountdown();
+		warningInterval = window.setInterval(updateCountdown, 1000);
+		warningOverlay.querySelector('[data-session-stay]')?.addEventListener('click', async () => {
+			recordActivity();
+			await heartbeat();
+		});
+		warningOverlay.querySelector('[data-session-signout]')?.addEventListener('click', () => {
+			logoutForInactivity('manual');
+		});
+		warningOverlay.querySelector('[data-session-stay]')?.focus();
+	}
+
+	async function heartbeat() {
+		if (heartbeatInFlight || loggingOut || !getAuthToken()) return;
+		heartbeatInFlight = true;
+		lastHeartbeatAt = Date.now();
+		try {
+			const response = await fetch(API_BASE + '/api/auth/heartbeat', {
+				method: 'POST',
+				credentials: 'include',
+				cache: 'no-store',
+			});
+			if (response.status === 401) {
+				await logoutForInactivity();
+				return;
+			}
+			if (response.ok) lastHeartbeatAt = Date.now();
+		} catch (error) {
+			console.error('Could not renew the session.', error);
+		} finally {
+			heartbeatInFlight = false;
+		}
+	}
+
+	async function logoutForInactivity(reason) {
+		if (loggingOut) return;
+		loggingOut = true;
+		dismissSessionWarning();
+		if (sessionTimer) {
+			window.clearInterval(sessionTimer);
+			sessionTimer = null;
+		}
+		try {
+			await fetch(API_BASE + '/api/auth/logout', {
+				method: 'POST',
+				credentials: 'include',
+				keepalive: true,
+			});
+		} catch (_error) {
+			// Clear the local credential and redirect even if the API is unreachable.
+		}
+		setAuthToken('');
+		try {
+			localStorage.removeItem('ww_user_email');
+			localStorage.removeItem('ww_user_role');
+			localStorage.removeItem('ww_can_edit_delete');
+			localStorage.removeItem('ww_user_name');
+		} catch (error) {
+			console.error('Could not clear cached user details.', error);
+		}
+		const reasonQuery = reason === 'manual' ? '' : '?reason=idle';
+		window.location.href = (window.location.pathname.includes('/pages/') ? '../login.html' : 'login.html') + reasonQuery;
+	}
+
+	function recordActivity(event) {
+		if (warningOverlay && event && warningOverlay.contains(event.target)) {
+			if (event.type !== 'pointermove') lastActivityAt = Date.now();
+			return;
+		}
+		lastActivityAt = Date.now();
+		dismissSessionWarning();
+		if (lastActivityAt - lastHeartbeatAt >= OPS_SESSION_HEARTBEAT_INTERVAL_MS) {
+			heartbeat();
+		}
+	}
+
+	['pointerdown', 'keydown', 'scroll', 'touchstart'].forEach((eventName) => {
+		document.addEventListener(eventName, recordActivity, { passive: true });
+	});
+	document.addEventListener('pointermove', recordActivity, { passive: true });
+
+	sessionTimer = window.setInterval(() => {
+		const now = Date.now();
+		const idleFor = now - lastActivityAt;
+		if (idleFor >= OPS_SESSION_IDLE_TIMEOUT_MS) {
+			logoutForInactivity('idle');
+		} else if (idleFor >= OPS_SESSION_IDLE_TIMEOUT_MS - OPS_SESSION_WARNING_MS) {
+			showSessionWarning();
+		} else if (now - lastActivityAt < OPS_SESSION_HEARTBEAT_INTERVAL_MS
+			&& now - lastHeartbeatAt >= OPS_SESSION_HEARTBEAT_INTERVAL_MS) {
+			heartbeat();
+		}
+	}, 1000);
+	heartbeat();
+}
 const DASHBOARD_REFRESH_STAMP_KEY = 'ww_dashboard_data_refreshed_at';
 const DASHBOARD_AUTO_REFRESH_INTERVAL_MS = 5 * 60 * 1000;
 const SALES_PENDING_SYNC_PREFIX = 'ww_pending_sales_sync_';
@@ -15172,6 +15314,9 @@ document.addEventListener('DOMContentLoaded', async () => {
 	try { bindPasswordToggles(); } catch (_e) { /* keep page usable */ }
 	try { bindAuthPanels(); } catch (_e) { /* keep page usable */ }
 	try { bindPasswordAssistanceForms(); } catch (_e) { /* keep page usable */ }
+	if (isAuthPage && new URLSearchParams(window.location.search).get('reason') === 'idle') {
+		setAuthMessage('You were signed out after 30 minutes of inactivity. Please sign in again.', true);
+	}
 
 	try { normalizeChronologicalOrderAcrossAppDataStorage(); } catch (_e) { /* ignore */ }
 	try { initSidebarToggle(); } catch (_e) { /* ignore */ }
@@ -15188,6 +15333,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 			if (meRes.ok) {
 				authenticated = true;
 				const me = await meRes.json();
+				if (me?.user?.token && !getAuthToken()) setAuthToken(me.user.token);
 				cacheSessionUser(me?.user || {});
 				renderTopbarUserMenu(window.__wwCurrentUser);
 				const meEmail = String(me?.user?.email || '').trim().toLowerCase();
@@ -15208,6 +15354,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 		window.location.href = loginHref;
 		return;
 	}
+	if (authenticated) initOpsSessionTimeout();
 
 	// ── Phase 1: render immediately from localStorage — zero network wait ──
 	initDashboardPage();

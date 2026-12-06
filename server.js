@@ -104,6 +104,8 @@ const SESSION_COOKIE = 'ww_session';
 
 const SESSION_AGE_MS = 1000 * 60 * 60 * 12;
 
+const OPS_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
 const IS_PROD = process.env.NODE_ENV === 'production' || !!process.env.VERCEL;
 
 const DEV_EMAIL = 'naanabrenda52@gmail.com';
@@ -359,11 +361,11 @@ async function getSession(token) {
 
 
   const cached = sessionCache.get(token);
-
-  if (cached && cached.expiresAtMs > Date.now()) {
-
+  if (cached
+    && cached.expiresAtMs > Date.now()
+    && Date.parse(cached.value.expiresAt) > Date.now()
+    && Date.parse(cached.value.absoluteExpiresAt) > Date.now()) {
     return cached.value;
-
   }
 
 
@@ -380,12 +382,10 @@ async function getSession(token) {
 
 
 
-  if (Date.parse(session.expires_at) < Date.now()) {
-
+  const absoluteExpiresAtMs = Date.parse(session.createdAt) + SESSION_AGE_MS;
+  if (Date.parse(session.expires_at) < Date.now() || absoluteExpiresAtMs < Date.now()) {
     await Session.deleteOne({ token });
-
     sessionCache.delete(token);
-
     return null;
 
   }
@@ -397,9 +397,8 @@ async function getSession(token) {
   const value = {
 
     token: session.token,
-
     expiresAt: session.expires_at,
-
+    absoluteExpiresAt: new Date(absoluteExpiresAtMs).toISOString(),
     id: u._id,
 
     name: u.name,
@@ -431,15 +430,12 @@ function extractBearerToken(headerValue) {
 
 async function attachUser(req, _res, next) {
 
-  // Prefer a Bearer token (used by the ops console, which runs on a
-  // different domain than this API — a cross-site cookie is unreliable
-  // there since many browsers block third-party cookies outright). Fall
-  // back to the cookie for same-origin callers. EventSource (used for
-  // /api/live-updates) can't send custom headers at all, so as a last
-  // resort that one route also accepts the token as a query param.
+  // Ops sessions use Bearer tokens so credentials remain scoped to a tab.
+  // EventSource can't send custom headers, so /api/live-updates also accepts
+  // its token as a query parameter.
   const headerToken = extractBearerToken(req.headers.authorization);
   const queryToken = (req.path === '/api/live-updates' && typeof req.query.token === 'string') ? req.query.token : null;
-  const token = headerToken || req.cookies[SESSION_COOKIE] || queryToken;
+  const token = headerToken || queryToken;
 
   req.user = await getSession(token);
 
@@ -2508,9 +2504,9 @@ app.post('/api/auth/register/verify', async (req, res, next) => {
     });
     await clearPendingSignup(email);
     const token = crypto.randomUUID();
-    const expiresAt = new Date(Date.now() + SESSION_AGE_MS).toISOString();
+    const expiresAt = new Date(Date.now() + OPS_SESSION_IDLE_TIMEOUT_MS).toISOString();
     await Session.create({ token, user_id: user._id, expires_at: expiresAt });
-    res.cookie(SESSION_COOKIE, token, cookieOpts(SESSION_AGE_MS));
+    res.clearCookie(SESSION_COOKIE);
     await logSecurityEvent({ userName: entry.name, userRole: entry.role, event: 'created their account (PIN confirmed)', subject: String(user._id) });
     res.status(201).json({
       token,
@@ -2578,7 +2574,7 @@ app.post('/api/auth/login', async (req, res, next) => {
 
     const token = crypto.randomUUID();
 
-    const expiresAt = new Date(Date.now() + SESSION_AGE_MS).toISOString();
+    const expiresAt = new Date(Date.now() + OPS_SESSION_IDLE_TIMEOUT_MS).toISOString();
 
     const timestamp = nowIso();
 
@@ -2598,7 +2594,7 @@ app.post('/api/auth/login', async (req, res, next) => {
 
 
 
-    res.cookie(SESSION_COOKIE, token, cookieOpts(SESSION_AGE_MS));
+    res.clearCookie(SESSION_COOKIE);
 
     const overrideRoles = SPECIAL_ACCESS_OVERRIDES[String(user.email || '').toLowerCase()] || [];
 
@@ -2654,6 +2650,39 @@ app.post('/api/auth/logout', ensureAuthenticated, async (req, res) => {
 
   res.json({ ok: true });
 
+});
+
+app.post('/api/auth/heartbeat', ensureAuthenticated, async (req, res, next) => {
+  try {
+    const now = Date.now();
+    const absoluteExpiresAt = Date.parse(req.user.absoluteExpiresAt);
+    if (!Number.isFinite(absoluteExpiresAt) || absoluteExpiresAt <= now) {
+      await Session.deleteOne({ token: req.user.token });
+      clearCachedSession(req.user.token);
+      res.status(401).json({ message: 'Session expired. Please sign in again.' });
+      return;
+    }
+
+    const expiresAt = new Date(Math.min(now + OPS_SESSION_IDLE_TIMEOUT_MS, absoluteExpiresAt)).toISOString();
+    const result = await Session.updateOne(
+      {
+        token: req.user.token,
+        expires_at: { $gt: new Date(now).toISOString() },
+        createdAt: { $gt: new Date(now - SESSION_AGE_MS) },
+      },
+      { $set: { expires_at: expiresAt } },
+    );
+    if (!result.matchedCount) {
+      clearCachedSession(req.user.token);
+      res.status(401).json({ message: 'Session expired. Please sign in again.' });
+      return;
+    }
+
+    clearCachedSession(req.user.token);
+    res.json({ ok: true, expiresAt });
+  } catch (error) {
+    next(error);
+  }
 });
 
 
