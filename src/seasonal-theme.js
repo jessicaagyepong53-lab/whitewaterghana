@@ -59,24 +59,24 @@
 	if (script && script.src && !document.querySelector('link[data-ww-seasonal-theme]')) {
 		const stylesheet = document.createElement('link');
 		stylesheet.rel = 'stylesheet';
-		stylesheet.href = script.src.replace(/seasonal-theme\.js(?:\?.*)?$/, 'seasonal-theme.css?v=5');
+		stylesheet.href = script.src.replace(/seasonal-theme\.js(?:\?.*)?$/, 'seasonal-theme.css?v=9');
 		stylesheet.setAttribute('data-ww-seasonal-theme', '');
 		document.head.appendChild(stylesheet);
 	}
 
 	let effectKey = '';
 	let effectLayer = null;
+	let typingTimeout = null;
 
 	function addParticles(layer, count, symbol, sizeRange) {
-		const positions = [7, 18, 30, 42, 54, 66, 78, 89, 96];
 		for (let i = 0; i < count; i += 1) {
 			const particle = document.createElement('span');
 			particle.className = 'ww-seasonal-particle';
 			particle.textContent = symbol;
-			particle.style.left = positions[i] + '%';
+			particle.style.left = (((i * 47) % 97) + 1) + '%';
 			particle.style.fontSize = (sizeRange[0] + (i % 3) * 2) + 'px';
-			particle.style.animationDelay = (i * 1.6) + 's';
-			particle.style.animationDuration = (20 + (i % 4) * 2) + 's';
+			particle.style.animationDelay = -((i * 1.3) % 24) + 's';
+			particle.style.animationDuration = (26 + (i % 4) * 2) + 's';
 			particle.style.setProperty('--ww-drift', ((i % 2 ? 1 : -1) * (18 + i * 2)) + 'px');
 			layer.appendChild(particle);
 		}
@@ -98,7 +98,7 @@
 		effectLayer.setAttribute('aria-hidden', 'true');
 
 		if (theme.name === 'christmas') {
-			addParticles(effectLayer, 9, '\u2744', [13, 17]);
+			addParticles(effectLayer, 18, '\u2744', [8, 10]);
 		} else if (theme.name === 'new-year') {
 			addParticles(effectLayer, 7, '\u2726', [9, 13]);
 		} else if (theme.name === 'valentines') {
@@ -134,6 +134,30 @@
 	}
 
 	updateSeasonalTheme();
+	function isTextEntryTarget(target) {
+		if (!target || !target.tagName) return false;
+		if (target.isContentEditable || target.tagName.toLowerCase() === 'textarea') return true;
+		if (target.tagName.toLowerCase() !== 'input') return false;
+		return !['button', 'checkbox', 'color', 'file', 'hidden', 'image', 'radio', 'range', 'reset', 'submit']
+			.includes((target.type || 'text').toLowerCase());
+	}
+
+	function pauseSeasonalEffectWhileTyping(event) {
+		if (!effectLayer || !isTextEntryTarget(event.target)) return;
+		if (event.type === 'keydown' && event.key !== 'Backspace' && event.key !== 'Delete' &&
+			(event.key.length !== 1 || event.ctrlKey || event.metaKey || event.altKey)) return;
+
+		document.body.classList.add('ww-seasonal-typing');
+		if (typingTimeout !== null) window.clearTimeout(typingTimeout);
+		typingTimeout = window.setTimeout(function () {
+			document.body.classList.remove('ww-seasonal-typing');
+			typingTimeout = null;
+		}, 1800);
+	}
+
+	['keydown', 'input', 'compositionstart'].forEach(function (eventName) {
+		document.addEventListener(eventName, pauseSeasonalEffectWhileTyping, true);
+	});
 	window.setInterval(updateSeasonalTheme, 60 * 60 * 1000);
 	document.addEventListener('visibilitychange', function () {
 		if (!document.hidden) updateSeasonalTheme();

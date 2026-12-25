@@ -14,7 +14,7 @@
 		const cs = document.currentScript;
 		if (!cs || !cs.src || window.__wwEnhancementsRequested) return;
 		window.__wwEnhancementsRequested = true;
-		['month-manager.js?v=2', 'smart-suggest.js?v=1', 'seasonal-theme.js?v=5'].forEach((file) => {
+		['month-manager.js?v=2', 'smart-suggest.js?v=1', 'seasonal-theme.js?v=9'].forEach((file) => {
 			const tag = document.createElement('script');
 			tag.src = cs.src.replace(/script\.js(\?.*)?$/, file);
 			tag.defer = true;
