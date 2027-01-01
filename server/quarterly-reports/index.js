@@ -16,7 +16,6 @@ const crypto = require('crypto');
 
 const {
   justCompletedQuarter,
-  quarterEndingToday,
   quarterLabel,
   buildQuarterlyAnalysis,
   justCompletedYear,
@@ -147,33 +146,45 @@ async function writeVaultData(AppData, data, broadcastRealtimeUpdate) {
   }
 }
 
-// Finds (or creates) a root-level Financial Reports folder named after the
-// report's year — e.g. "2026" — so quarterly and annual reports for the
-// same year land side by side instead of piling up flat at the section
-// root. Mutates vaultData.folders in place (caller writes it back along
-// with the new file record in a single AppData write) and matches the
-// exact folder shape server.js's own "New Folder" route creates, so it's
-// indistinguishable from a folder a person made by hand — renameable,
-// deletable, browsable the same way.
-function findOrCreateYearFolder(vaultData, year, section, nowIso) {
-  if (!Number.isFinite(Number(year))) return null;
-  const folderName = String(year);
-  const existing = vaultData.folders.find((f) => (
-    String(f.section || '') === section
-    && !String(f.parentFolderId || '').trim()
-    && String(f.name || '') === folderName
-  ));
-  if (existing) return existing.folderId;
+function findOrCreateReportYearFolder(vaultData, category, year, section, nowIso) {
+  const reportFolderName = category === 'Quarterly Report'
+    ? 'Quarterly Reports'
+    : category === 'Annual Report'
+      ? 'Annual Reports'
+      : '';
+  const numericYear = Number(year);
+  if (!reportFolderName || !Number.isInteger(numericYear) || numericYear < 1900 || numericYear > 9999) return null;
 
-  const folder = {
-    folderId: crypto.randomUUID(),
-    section,
-    name: folderName,
-    parentFolderId: null,
-    createdAt: nowIso(),
+  const findOrCreateFolder = (name, parentFolderId) => {
+    const existing = vaultData.folders.find((folder) => (
+      String(folder.section || '') === section
+      && String(folder.parentFolderId || '') === String(parentFolderId || '')
+      && String(folder.name || '') === name
+    ));
+    if (existing) return existing.folderId;
+
+    const folder = {
+      folderId: crypto.randomUUID(),
+      section,
+      name,
+      parentFolderId: parentFolderId || null,
+      createdAt: nowIso(),
+    };
+    vaultData.folders.push(folder);
+    return folder.folderId;
   };
-  vaultData.folders.push(folder);
-  return folder.folderId;
+
+  const reportFolderId = findOrCreateFolder(reportFolderName, null);
+  return findOrCreateFolder(String(numericYear), reportFolderId);
+}
+
+function organizeExistingReportFolders(vaultData, section, nowIso) {
+  for (const report of vaultData.financialReports) {
+    const year = Number(report.year);
+    if (!Number.isInteger(year) || year < 1900 || year > 9999) continue;
+    const folderId = findOrCreateReportYearFolder(vaultData, report.category, year, section, nowIso);
+    if (folderId && String(report.folderId || '') !== folderId) report.folderId = folderId;
+  }
 }
 
 async function archiveReportToVault({ AppData, getGridFSBucket, broadcastRealtimeUpdate, nowIso }, {
@@ -198,7 +209,8 @@ async function archiveReportToVault({ AppData, getGridFSBucket, broadcastRealtim
   });
 
   const vaultData = await readVaultData(AppData);
-  const folderId = findOrCreateYearFolder(vaultData, year, 'financialReports', nowIso);
+  organizeExistingReportFolders(vaultData, 'financialReports', nowIso);
+  const folderId = findOrCreateReportYearFolder(vaultData, category, year, 'financialReports', nowIso);
 
   const record = {
     fileId: String(uploadStream.id),
@@ -424,6 +436,75 @@ async function generateAndSendAnnualReport(deps, { year, dryRun = false, generat
   return { analysis, pdfBuffer, saved: !!vaultRecord, emailed: !emailError, recipients, emailError };
 }
 
+async function reportPeriodAlreadyHandled(AppData, category, year, quarter) {
+  const data = await AppData.findOne({ key: RECORD_VAULT_KEY }).lean();
+  const reports = data && data.data && Array.isArray(data.data.financialReports)
+    ? data.data.financialReports
+    : [];
+  const periodLabel = quarter ? quarterLabel(year, quarter) : yearLabel(year);
+  const fileName = quarter
+    ? `WWW-Quarterly-Report-${year}-Q${quarter}.pdf`
+    : `WWW-Annual-Report-${year}.pdf`;
+  if (reports.some((report) => (
+    report.category === category
+    && (report.fileName === fileName || report.periodLabel === periodLabel)
+  ))) return true;
+
+  const config = await readConfig(AppData);
+  return quarter
+    ? config.lastSentQuarterLabel === periodLabel
+    : config.lastSentAnnualLabel === periodLabel;
+}
+
+async function runAutomaticReports(deps, now = new Date()) {
+  const results = [];
+  const completedQuarter = justCompletedQuarter(now);
+  const quarterPeriodLabel = quarterLabel(completedQuarter.year, completedQuarter.quarter);
+  if (!await reportPeriodAlreadyHandled(deps.AppData, 'Quarterly Report', completedQuarter.year, completedQuarter.quarter)) {
+    try {
+      const report = await generateAndSendQuarterlyReport(deps, {
+        year: completedQuarter.year,
+        quarter: completedQuarter.quarter,
+      });
+      results.push({
+        period: quarterPeriodLabel,
+        saved: !!report.saved,
+        emailed: !!report.emailed,
+        emailError: report.emailError || null,
+      });
+    } catch (error) {
+      if (error && error.code === 'NO_DATA') {
+        results.push({ period: quarterPeriodLabel, skipped: 'No sales data for this period.' });
+      } else {
+        throw error;
+      }
+    }
+  }
+
+  if (now.getMonth() === 0) {
+    const completedYear = justCompletedYear(now).year;
+    const annualPeriodLabel = yearLabel(completedYear);
+    if (!await reportPeriodAlreadyHandled(deps.AppData, 'Annual Report', completedYear)) {
+      try {
+        const report = await generateAndSendAnnualReport(deps, { year: completedYear });
+        results.push({
+          period: annualPeriodLabel,
+          saved: !!report.saved,
+          emailed: !!report.emailed,
+          emailError: report.emailError || null,
+        });
+      } catch (error) {
+        if (error && error.code === 'NO_DATA') {
+          results.push({ period: annualPeriodLabel, skipped: 'No sales data for this year.' });
+        } else {
+          throw error;
+        }
+      }
+    }
+  }
+  return results;
+}
+
 function mountQuarterlyReportRoutes(app, deps) {
   const { AppData, ProductionBatch, nowIso, createError, ensureAuthenticated, SPECIAL_ACCESS_OVERRIDES, logActivity } = deps;
   // Record what a person did in the Business Activity log. Never blocks the report itself.
@@ -445,6 +526,28 @@ function mountQuarterlyReportRoutes(app, deps) {
   }
 
   const authGuards = ensureAuthenticated ? [ensureAuthenticated, requireFinanceAccess] : [requireFinanceAccess];
+
+  app.get('/api/reports/cron', async (req, res, next) => {
+    const secret = String(process.env.CRON_SECRET || '');
+    if (!secret) {
+      res.status(503).json({ ok: false, message: 'CRON_SECRET is not configured.' });
+      return;
+    }
+    const expected = Buffer.from(`Bearer ${secret}`);
+    const provided = Buffer.from(String(req.headers.authorization || ''));
+    if (expected.length !== provided.length || !crypto.timingSafeEqual(expected, provided)) {
+      res.status(401).json({ ok: false, message: 'Unauthorized.' });
+      return;
+    }
+    try {
+      if (typeof deps.ensureCurrentMonthShared === 'function') {
+        await deps.ensureCurrentMonthShared();
+      }
+      res.json({ ok: true, reports: await runAutomaticReports(deps) });
+    } catch (error) {
+      next(error);
+    }
+  });
 
   app.get('/api/reports/quarterly/config', ...authGuards, async (_req, res, next) => {
     try {
@@ -660,55 +763,27 @@ function mountQuarterlyReportRoutes(app, deps) {
     res.json({ year, quarters, annual: checkPeriodAvailability({ periodType: 'year', year }, now) });
   });
 
-  // ── Automatic quarterly cron ──
-  // Fires at 23:55 on the LAST DAY of each quarter (Mar 31, Jun 30, Sep 30,
-  // Dec 31) rather than the 1st of the following month. This is deliberate:
-  // it leaves Jan 1st free and unambiguous for the annual cron below —
-  // previously both the Q4 report (firing Jan 1st) and, if an annual cron
-  // were added, the annual report would land on the same day and could be
-  // confused for a duplicate. Two separate cron expressions are needed
-  // because months don't share a "last day" number: 31 for Mar/Dec, 30 for
-  // Jun/Sep — each only fires in months that actually have that date.
-  // Because we're firing ON the closing day itself (not after it), the
-  // quarter is derived directly from today's month (quarterEndingToday),
-  // not from justCompletedQuarter()'s "most recently finished quarter as of
-  // today" logic — that would incorrectly look one quarter too far back if
-  // used on the closing day itself. Only runs on the persistent Render
-  // service, mirroring the same reasoning already documented for
-  // Socket.IO/SSE in this app: Vercel's serverless functions do not stay
-  // alive to host a cron timer.
+  // The daily check also catches a period missed while the service was offline.
+  // It only generates a period that is not already archived or marked sent.
   if (!process.env.VERCEL) {
-    const runQuarterlyCron = async () => {
+    cron.schedule('15 0 * * *', async () => {
       try {
-        const { year, quarter } = quarterEndingToday(new Date());
-        console.log(`[QuarterlyReport] Auto-sending report for ${quarterLabel(year, quarter)}...`);
-        const result = await generateAndSendQuarterlyReport(deps, { year, quarter, dryRun: false });
-        if (result.emailed) console.log(`[QuarterlyReport] Sent ${result.analysis.label} to: ${result.recipients.join(', ')}`);
-        else console.error(`[QuarterlyReport] ${result.analysis.label} ${result.saved ? 'saved to the Record Vault' : 'NOT saved'}, but email failed: ${result.emailError}`);
+        const reports = await runAutomaticReports(deps);
+        reports.forEach((report) => {
+          if (report.emailError) console.error(`[Reports] ${report.period} archived but email failed: ${report.emailError}`);
+          else console.log(`[Reports] Automatic result for ${report.period}: ${JSON.stringify(report)}`);
+        });
       } catch (error) {
-        console.error('[QuarterlyReport] Automatic send failed:', error && error.message ? error.message : error);
+        console.error('[Reports] Automatic report check failed:', error && error.message ? error.message : error);
       }
-    };
-    cron.schedule('55 23 31 3,12 *', runQuarterlyCron); // Mar 31 (Q1), Dec 31 (Q4)
-    cron.schedule('55 23 30 6,9 *', runQuarterlyCron); // Jun 30 (Q2), Sep 30 (Q3)
-
-    // ── Automatic annual cron ──
-    // Fires at 00:15 on Jan 1st — 20 minutes after the Dec 31 quarterly
-    // cron above, giving it a clear run before the annual one starts, and
-    // squarely on "the 1st of January" as requested, with no same-day
-    // clash against any quarterly report.
-    cron.schedule('15 0 1 1 *', async () => {
-      try {
-        const { year } = justCompletedYear(new Date());
-        console.log(`[AnnualReport] Auto-sending report for ${yearLabel(year)}...`);
-        const result = await generateAndSendAnnualReport(deps, { year, dryRun: false });
-        if (result.emailed) console.log(`[AnnualReport] Sent ${result.analysis.label} to: ${result.recipients.join(', ')}`);
-        else console.error(`[AnnualReport] ${result.analysis.label} ${result.saved ? 'saved to the Record Vault' : 'NOT saved'}, but email failed: ${result.emailError}`);
-      } catch (error) {
-        console.error('[AnnualReport] Automatic send failed:', error && error.message ? error.message : error);
-      }
-    });
+    }, { timezone: 'Africa/Accra' });
   }
 }
 
-module.exports = { mountQuarterlyReportRoutes, generateAndSendQuarterlyReport, generateAndSendAnnualReport };
+module.exports = {
+  mountQuarterlyReportRoutes,
+  generateAndSendQuarterlyReport,
+  generateAndSendAnnualReport,
+  findOrCreateReportYearFolder,
+  runAutomaticReports,
+};

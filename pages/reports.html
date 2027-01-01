@@ -56,8 +56,15 @@
           <option value="month">Per Month</option>
           <option value="year">Per Year</option>
         </select>
-        <input type="month" id="rep-filter-month" class="rep-filter-control" onchange="applyReportsFilter()" style="padding:8px 12px;border:1px solid #c8ddec;border-radius:8px;font-size:13px;background:#fff;display:none;">
+        <label id="rep-filter-year-label" for="rep-filter-year" style="display:none;font-size:13px;">Year</label>
         <select id="rep-filter-year" class="rep-filter-control" onchange="applyReportsFilter()" style="padding:8px 12px;border:1px solid #c8ddec;border-radius:8px;font-size:13px;background:#fff;cursor:pointer;display:none;"></select>
+        <label id="rep-filter-month-label" for="rep-filter-month" style="display:none;font-size:13px;">Month</label>
+        <select id="rep-filter-month" class="rep-filter-control" onchange="applyReportsFilter()" style="padding:8px 12px;border:1px solid #c8ddec;border-radius:8px;font-size:13px;background:#fff;cursor:pointer;display:none;">
+          <option value="01">January</option><option value="02">February</option><option value="03">March</option>
+          <option value="04">April</option><option value="05">May</option><option value="06">June</option>
+          <option value="07">July</option><option value="08">August</option><option value="09">September</option>
+          <option value="10">October</option><option value="11">November</option><option value="12">December</option>
+        </select>
         <button type="button" class="btn-print" id="rep-export-btn" onclick="exportReports()">Export Reports</button>
       </div>
     </div>
@@ -129,7 +136,8 @@
     <div id="rep-tab-financial" class="tab-panel">
       <div class="grid-two">
         <div>
-          <h3>Profit &amp; Loss Statement</h3>
+          <h3>Operational Profit Estimate</h3>
+          <p class="bud-muted">Management estimate from sales, production and purchasing records; not a ledger-based financial statement.</p>
           <table class="data-table">
             <thead><tr><th>Line Item</th><th>Amount (GH)</th></tr></thead>
             <tbody id="pl-tbody"></tbody>
@@ -147,6 +155,38 @@
           </div>
         </div>
       </div>
+      <div class="info-box" style="margin-top:16px;">
+        <strong>General-ledger reports</strong>
+        <p>These reports use only recorded ledger entries through the selected period end. They exclude invoices, inventory, payroll and asset records that have not been posted to the General Ledger. An imbalance means the ledger needs review; these reports are not a substitute for an accountant's period close.</p>
+      </div>
+      <h3>Statement of Profit or Loss — selected period</h3>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+        <span id="ledger-profit-loss-period" class="bud-muted"></span>
+        <button type="button" class="btn-secondary" onclick="exportLedgerFinancialReport('profit-or-loss')">Download Profit or Loss CSV</button>
+      </div>
+      <table class="data-table">
+        <thead><tr><th>Section</th><th>Account</th><th>Amount (GH₵)</th></tr></thead>
+        <tbody id="ledger-profit-loss-tbody"></tbody>
+      </table>
+      <h3>Trial Balance — as at period end</h3>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+        <span id="ledger-trial-balance-status" class="badge"></span>
+        <button type="button" class="btn-secondary" onclick="exportLedgerFinancialReport('trial-balance')">Download Trial Balance CSV</button>
+      </div>
+      <table class="data-table">
+        <thead><tr><th>Account</th><th>Type</th><th>Debit balance (GH₵)</th><th>Credit balance (GH₵)</th></tr></thead>
+        <tbody id="ledger-trial-balance-tbody"></tbody>
+        <tfoot><tr><th>Total</th><th></th><th id="ledger-trial-balance-debits"></th><th id="ledger-trial-balance-credits"></th></tr></tfoot>
+      </table>
+      <h3 style="margin-top:22px;">Statement of Financial Position — as at period end</h3>
+      <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:8px;">
+        <span id="ledger-position-status" class="badge"></span>
+        <button type="button" class="btn-secondary" onclick="exportLedgerFinancialReport('financial-position')">Download Statement CSV</button>
+      </div>
+      <table class="data-table">
+        <thead><tr><th>Section</th><th>Account</th><th>Amount (GH₵)</th></tr></thead>
+        <tbody id="ledger-position-tbody"></tbody>
+      </table>
     </div>
 
     <div id="rep-tab-operations" class="tab-panel">
@@ -220,7 +260,10 @@
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/hammerjs@2.0.8/hammer.min.js"></script>
 <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-zoom@2.0.1/dist/chartjs-plugin-zoom.min.js"></script>
-<script src="../src/script.js?v=20261225e"></script>
+<script src="../src/sales-reporting.js?v=20270101a"></script>
+<script src="../src/accounting-reports.js?v=20270101a"></script>
+<script src="../src/script.js?v=20270101e"></script>
+<script src="../src/button-tips.js?v=20270101b"></script>
 <script src="../src/budget-engine.js?v=20261031a"></script>
 <script src="../src/budget-ui.js?v=20261031a"></script>
 <script src="../src/conn-status.js?v=20261029a"></script>
@@ -240,8 +283,8 @@
       const filterYear = document.getElementById('rep-filter-year');
 
       let url = API_BASE + '/api/reports/sales-summary';
-      if (filterType && filterType.value === 'month' && filterMonth && filterMonth.value) {
-        url += '?month=' + encodeURIComponent(filterMonth.value);
+      if (filterType && filterType.value === 'month' && filterMonth && filterMonth.value && filterYear && filterYear.value) {
+        url += '?month=' + encodeURIComponent(filterYear.value + '-' + filterMonth.value);
       } else if (filterType && filterType.value === 'year' && filterYear && filterYear.value) {
         url += '?year=' + encodeURIComponent(filterYear.value);
       }

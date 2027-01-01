@@ -28,91 +28,85 @@
 <h2>Approval Queue</h2>
 <p>Access: CEO &amp; Manager</p>
 <p><strong>NOTE:</strong> All edit and delete requests submitted by supervisors and staff must be approved here before changes take effect in the system.</p>
-<p>Pending Approvals: <strong>2</strong></p>
-
-<hr>
-<h3>Pending Request 1 of 2</h3>
-<p>
-  <strong>Type:</strong> Edit Request<br>
-  <strong>Submitted By:</strong> Kweku Asare (Supervisor)<br>
-  <strong>Date &amp; Time:</strong> Mar 18, 2026  9:14am<br>
-  <strong>Module:</strong> Inventory
-</p>
-<table border="1" cellpadding="6">
-  <tr><th>Field</th><th>Old Value</th><th>New Value</th></tr>
-  <tr>
-    <td>Item: Sachet Rolls (500m)  Quantity</td>
-    <td>180 rolls</td>
-    <td>120 rolls</td>
-  </tr>
-</table>
-<p><strong>Reason:</strong> Physical stock count conducted at 8am. Correcting system quantity to match actual count.</p>
-<form action="approvals.html">
-  <button type="submit" name="decision" value="approve">Approve</button>
-  <button type="submit" name="decision" value="reject">Reject</button>
-  <button type="submit" name="decision" value="clarify">Request Clarification</button>
-</form>
-
-<hr>
-<h3>Pending Request 2 of 2</h3>
-<p>
-  <strong>Type:</strong> Delete Request<br>
-  <strong>Submitted By:</strong> Abena Frimpong (Supervisor)<br>
-  <strong>Date &amp; Time:</strong> Mar 17, 2026  4:30pm<br>
-  <strong>Module:</strong> Sales Orders
-</p>
-<table border="1" cellpadding="6">
-  <tr><th>Record</th><th>Details</th></tr>
-  <tr>
-    <td>Order: SO-2026-115</td>
-    <td>Customer: Tema Cold Room | Amount: GH 1,750.00</td>
-  </tr>
-</table>
-<p><strong>Reason:</strong> Customer cancelled order before fulfilment. Invoice not yet sent. Requesting removal from register.</p>
-<form action="approvals.html">
-  <button type="submit" name="decision" value="approve">Approve</button>
-  <button type="submit" name="decision" value="reject">Reject</button>
-  <button type="submit" name="decision" value="clarify">Request Clarification</button>
-</form>
-
+<p>Pending Approvals: <strong id="approval-pending-count">Loading...</strong></p>
+<div id="approval-live-queue"></div>
 <hr>
 <h3>Approval History</h3>
-<table border="1" cellpadding="6">
-  <tr>
-    <th>Date</th>
-    <th>Submitted By</th>
-    <th>Action Type</th>
-    <th>Description</th>
-    <th>Decision</th>
-    <th>Decided By</th>
-  </tr>
-  <tr>
-    <td>Mar 16</td>
-    <td>K. Mensah</td>
-    <td>Edit</td>
-    <td>Updated vendor price  PackRight Ltd</td>
-    <td>Approved</td>
-    <td>CEO</td>
-  </tr>
-  <tr>
-    <td>Mar 14</td>
-    <td>E. Boateng</td>
-    <td>Delete</td>
-    <td>Remove duplicate invoice INV-2026-079</td>
-    <td>Approved</td>
-    <td>CEO</td>
-  </tr>
-  <tr>
-    <td>Mar 12</td>
-    <td>A. Darko</td>
-    <td>Edit</td>
-    <td>Correct batch output  B-2026-031</td>
-    <td>Rejected</td>
-    <td>CEO</td>
-  </tr>
-</table>
+<div id="approval-live-history"></div>
 
-  <script src="../src/script.js?v=20261225e"></script>
+  <script src="../src/script.js?v=20270101e"></script>
+  <script src="../src/button-tips.js?v=20270101b"></script>
   <script src="../src/conn-status.js?v=20261029a"></script>
+  <script>
+  (async function loadApprovalQueue() {
+    const escapeHtml = (value) => String(value ?? '')
+      .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+    const apiUrl = (typeof API_BASE === 'string' ? API_BASE : '') + '/api/approvals';
+
+    async function load() {
+      const queue = document.getElementById('approval-live-queue');
+      const history = document.getElementById('approval-live-history');
+      const count = document.getElementById('approval-pending-count');
+      try {
+        const response = await fetch(apiUrl, { credentials: 'include', cache: 'no-store' });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || 'Could not load approvals');
+        const items = Array.isArray(data.items) ? data.items : [];
+        const pending = items.filter((item) => item.status === 'Pending');
+        if (count) count.textContent = String(pending.length);
+        if (queue) {
+          queue.innerHTML = pending.length
+            ? pending.map((item) => `
+              <section style="border:1px solid #cbd5e1;border-radius:8px;padding:12px;margin:12px 0;">
+                <p><strong>${escapeHtml(item.requestType)}</strong> — ${escapeHtml(item.moduleName)}</p>
+                <p>Submitted by: ${escapeHtml(item.submittedByName || item.submittedBy)} (${escapeHtml(item.submittedByRole || 'unknown')})</p>
+                <p>Date: ${escapeHtml(item.submittedAt)}</p>
+                <p><strong>Reason:</strong> ${escapeHtml(item.reason)}</p>
+                <button type="button" data-approval-decision="approve" data-approval-id="${escapeHtml(item.id)}">Approve</button>
+                <button type="button" data-approval-decision="reject" data-approval-id="${escapeHtml(item.id)}">Reject</button>
+                <button type="button" data-approval-decision="clarify" data-approval-id="${escapeHtml(item.id)}">Request clarification</button>
+              </section>`).join('')
+            : '<p>No approvals are waiting.</p>';
+        }
+        const decided = items.filter((item) => item.status !== 'Pending');
+        if (history) {
+          history.innerHTML = decided.length
+            ? `<table border="1" cellpadding="6"><thead><tr><th>Date submitted</th><th>Submitted by</th><th>Request</th><th>Status</th><th>Decided by</th><th>Decision reason</th></tr></thead><tbody>${decided.map((item) => `<tr><td>${escapeHtml(item.submittedAt)}</td><td>${escapeHtml(item.submittedByName || item.submittedBy)}</td><td>${escapeHtml(item.requestType)} ${escapeHtml(item.moduleName)}</td><td>${escapeHtml(item.status)}</td><td>${escapeHtml(item.decidedByName || item.decidedBy || '')}</td><td>${escapeHtml(item.decisionReason || '')}</td></tr>`).join('')}</tbody></table>`
+            : '<p>No approval decisions recorded.</p>';
+        }
+      } catch (error) {
+        if (count) count.textContent = 'Unavailable';
+        if (queue) queue.innerHTML = `<p>${escapeHtml(error.message)}</p>`;
+      }
+    }
+
+    document.addEventListener('click', async (event) => {
+      const button = event.target.closest('[data-approval-decision][data-approval-id]');
+      if (!button) return;
+      const decision = button.dataset.approvalDecision;
+      const id = button.dataset.approvalId;
+      const reason = window.prompt('Enter a mandatory decision reason:');
+      if (!reason || !reason.trim()) return;
+      button.disabled = true;
+      try {
+        const response = await fetch(apiUrl + '/' + encodeURIComponent(id) + '/decision', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ decision, reason: reason.trim() }),
+        });
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.message || 'Decision failed');
+        await load();
+      } catch (error) {
+        window.alert(error.message);
+        button.disabled = false;
+      }
+    });
+
+    await load();
+  })();
+  </script>
 </body>
 </html>

@@ -330,7 +330,7 @@
     @media print {
       body { background: #fff !important; }
       .ops-sidebar, .ops-topbar, .page-header, .panel .tab-bar,
-      #acc-tab-ledger, #acc-tab-cashbook, #acc-tab-assets,
+      #acc-tab-ledger, #acc-tab-cashbook, #acc-tab-reconciliation, #acc-tab-assets,
       #acc-tab-summary, #acc-tab-currency,
       .slip-gen-header, .slip-toggle-btn, .sidebar-expand-btn,
       .slip-gen-actions, [class*="table-tools"],
@@ -422,6 +422,7 @@
     <div class="tab-bar">
       <button class="tab-btn tab-active" data-tab="ledger" onclick="switchTab('acc','ledger')">General Ledger</button>
       <button class="tab-btn" data-tab="cashbook" onclick="switchTab('acc','cashbook')">Cashbook</button>
+      <button class="tab-btn" data-tab="reconciliation" onclick="switchTab('acc','reconciliation')">Reconciliation</button>
       <button class="tab-btn" data-tab="salaries" onclick="switchTab('acc','salaries')">Salaries</button>
       <button class="tab-btn" data-tab="assets" onclick="switchTab('acc','assets')">Assets</button>
       <button class="tab-btn" data-tab="summary" onclick="switchTab('acc','summary')">Account Summary</button>
@@ -431,10 +432,20 @@
     </div>
     <div class="month-selector-bar" id="acc-entry-month-bar" style="margin:0 0 14px 0;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
       <label for="acc-entry-month-select" style="font-weight:600;">Working month:</label>
-      <input id="acc-entry-month-select" class="form-control" type="month" style="max-width:220px;" />
+      <select id="acc-entry-month-select" class="form-control" style="max-width:220px;"></select>
       <span style="color:#64748b;font-size:0.85rem;">Choose the month you want to use for new ledger, cashbook, and asset entries.</span>
+      <span id="acc-period-status" class="badge" style="margin-left:auto;"></span>
+      <button type="button" class="btn-secondary" id="acc-period-close-btn">Close period</button>
+      <button type="button" class="btn-secondary" id="acc-period-reopen-btn" style="display:none;">Reopen period</button>
     </div>
     <div id="acc-tab-ledger" class="tab-panel tab-active">
+      <div class="month-selector-bar" id="ledger-view-filter-bar" style="margin:0 0 14px 0;display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <label for="ledger-view-year-select" style="font-weight:600;">View year:</label>
+        <select id="ledger-view-year-select" class="form-control" style="max-width:150px;"></select>
+        <label for="ledger-view-month-select" style="font-weight:600;">Month:</label>
+        <select id="ledger-view-month-select" class="form-control" style="max-width:220px;"></select>
+        <span style="color:#64748b;font-size:0.85rem;">New months appear automatically when the calendar reaches them.</span>
+      </div>
       <div class="info-box" style="margin-bottom:14px;">
         <p><strong>General Ledger</strong> records every financial transaction using double-entry bookkeeping. Each entry has a <em>debit</em> and/or <em>credit</em> side.</p>
         <ul style="margin:6px 0 0 18px;line-height:1.7;">
@@ -463,11 +474,51 @@
       <div class="table-tools table-tools-bottom"><button type="button" class="btn-secondary acc-add-btn" data-add-entity="cashbook">Add Entry <i class="fa-solid fa-plus"></i></button></div>
       <div class="cashbook-summary" id="cashbook-summary-cards"></div>
     </div>
+    <div id="acc-tab-reconciliation" class="tab-panel">
+      <div class="info-box" style="margin-bottom:14px;">
+        <p><strong>Bank / MoMo balance reconciliation</strong> compares the closing balance on an external statement with the selected Asset account in the General Ledger. This records a dated, read-only reconciliation snapshot; it does not import individual statement lines or post adjustment entries.</p>
+        <p>Register the bank or MoMo account first. If the balances differ, explain the difference in the note before saving.</p>
+      </div>
+      <div class="grid-two">
+        <div class="form-group">
+          <label for="acc-recon-account">Company bank / MoMo account</label>
+          <select id="acc-recon-account" class="form-control"><option value="">Loading accounts…</option></select>
+        </div>
+        <div class="form-group">
+          <label for="acc-recon-ledger-account">Matching General Ledger Asset account</label>
+          <select id="acc-recon-ledger-account" class="form-control"><option value="">Select an Asset account</option></select>
+        </div>
+        <div class="form-group">
+          <label for="acc-recon-period">Statement month</label>
+          <input type="month" id="acc-recon-period" class="form-control" min="2026-03">
+        </div>
+        <div class="form-group">
+          <label for="acc-recon-statement-balance">Statement closing balance (GH₵)</label>
+          <input type="number" id="acc-recon-statement-balance" class="form-control" step="0.01" placeholder="Enter closing balance">
+        </div>
+      </div>
+      <p id="acc-recon-book-balance" class="bud-muted" aria-live="polite"></p>
+      <div class="form-group">
+        <label for="acc-recon-note">Difference / resubmission note</label>
+        <textarea id="acc-recon-note" class="form-control" rows="2" placeholder="Required if the balances differ or this month/account was already submitted"></textarea>
+      </div>
+      <button type="button" class="btn-primary" id="acc-recon-save">Save Reconciliation</button>
+      <p id="acc-recon-message" role="status" style="margin-top:8px;"></p>
+      <h3 style="margin-top:22px;">Saved reconciliation history</h3>
+      <div style="overflow-x:auto;">
+        <table class="data-table">
+          <thead><tr><th>Month</th><th>Type / Provider</th><th>Company account</th><th>Ledger account</th><th>Statement</th><th>Book</th><th>Difference</th><th>Status</th><th>Prepared by / at</th><th>Note</th></tr></thead>
+          <tbody id="acc-recon-history"><tr><td colspan="10">Loading saved reconciliations…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
     <div id="acc-tab-salaries" class="tab-panel">
       <div class="info-box" style="margin-bottom:14px;">
-        <p><strong>Salaries</strong> — Staff payment records on a monthly basis. Select a month to view or add payments.</p>
+        <p><strong>Salaries</strong> — Staff payment records on a monthly basis. Choose a year, then a month, to view or add payments.</p>
       </div>
       <div class="month-selector-bar" id="salary-week-bar" style="margin-bottom:14px;">
+        <label for="salary-year-select" style="font-weight:600;margin-right:8px;">Year:</label>
+        <select id="salary-year-select" class="form-control" style="max-width:130px;"></select>
         <label for="salary-week-select" style="font-weight:600;margin-right:8px;">Month:</label>
         <select id="salary-week-select" class="form-control" style="max-width:300px;"></select>
         <span style="margin-left:8px;color:#64748b;font-size:0.85rem;" id="salary-week-range"></span>
@@ -592,8 +643,7 @@
                     <option>October</option><option>November</option><option>December</option>
                   </select>
                   <select id="emp-period-year" class="slip-select" onchange="syncPeriodFromSelects()">
-                    <option>2024</option><option>2025</option><option>2026</option>
-                    <option>2027</option><option>2028</option><option>2029</option><option>2030</option>
+                    <!-- Populated dynamically for historical, current, and future years -->
                   </select>
                   <input type="hidden" id="emp-period">
                 </div>
@@ -1027,7 +1077,9 @@
   </div>
 </main>
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
-<script src="../src/script.js?v=20261225e"></script>
+<script src="../src/accounting-reports.js?v=20270101a"></script>
+<script src="../src/script.js?v=20270101e"></script>
+<script src="../src/button-tips.js?v=20270101b"></script>
   <script src="../src/fx-live.js?v=20261031a"></script>
 <script src="../src/assistant.js?v=20261029a"></script>
 <script src="../src/conn-status.js?v=20261029a"></script>
@@ -1046,10 +1098,22 @@
     const footDate = document.getElementById('slip-footer-date');
     if (hdrDate)  hdrDate.textContent  = dateStr;
     if (footDate) footDate.textContent = dateStr;
+    const yrSel = document.getElementById('emp-period-year');
+    if (yrSel) {
+      const startYear = now.getFullYear() - 5;
+      const endYear = now.getFullYear() + 5;
+      const savedYear = String(yrSel.value || '');
+      yrSel.innerHTML = '';
+      for (let year = startYear; year <= endYear; year++) {
+        yrSel.insertAdjacentHTML('beforeend', `<option value="${year}">${year}</option>`);
+      }
+      if (savedYear && savedYear >= String(startYear) && savedYear <= String(endYear)) {
+        yrSel.value = savedYear;
+      }
+    }
     // Try restoring saved state; fall back to defaults
     if (!loadSlipState()) {
       const moSel = document.getElementById('emp-period-month');
-      const yrSel = document.getElementById('emp-period-year');
       if (moSel) moSel.value = months[now.getMonth()];
       if (yrSel) yrSel.value = String(now.getFullYear());
       syncPeriodFromSelects();
@@ -1079,8 +1143,7 @@
 
     const periodStr = (document.getElementById('emp-period') || {}).value?.trim();
     const monthVal  = parsePeriodToYYYYMM(periodStr);
-    if (!monthVal)  { alert('Please enter a valid Pay Period (e.g. May 2026) before saving.'); return; }
-    if (monthVal < '2026-05') { alert('Salary slips can only be saved from May 2026 onwards.'); return; }
+    if (!monthVal)  { alert('Please enter a valid Pay Period (e.g. January 2027) before saving.'); return; }
 
     const fv = id => parseFloat((document.getElementById(id) || {}).value) || 0;
     const sumAmt = tId => {
@@ -1218,13 +1281,12 @@
   function updateSalaryToolbar() {
     const sel     = document.getElementById('salary-week-select');
     const month   = sel ? sel.value : '';
-    const isOld   = month && month !== '__all__' && month < '2026-05';
     const addBtn  = document.getElementById('salary-add-btn');
     const slipBtn = document.getElementById('salary-slip-toggle-btn');
     if (addBtn)  addBtn.style.display  = '';
-    if (slipBtn) slipBtn.style.display = isOld ? 'none' : '';
-    // Collapse the slip generator when switching to an older month
-    if (isOld) {
+    if (slipBtn) slipBtn.style.display = '';
+    // Collapse the slip generator when switching months
+    if (month && month !== '__all__') {
       const wrap = document.getElementById('slip-generator-wrap');
       if (wrap && wrap.classList.contains('open')) {
         wrap.classList.remove('open');
@@ -1745,7 +1807,7 @@
     wrap.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
 
-  // ── Intercept salary edit clicks for May 2026+ records ──
+  // ── Intercept salary edit clicks for all dated records ──
   document.addEventListener('click', function(e) {
     const editBtn = e.target.closest('.acc-edit-btn');
     if (!editBtn) return;
@@ -1753,8 +1815,6 @@
     const idx    = Number(editBtn.getAttribute('data-edit-idx'));
     const record = (typeof accountingData !== 'undefined') ? accountingData.salaries[idx] : null;
     if (!record) return;
-    const month  = record.month || '';
-    if (month < '2026-05') return; // let script.js handle old records normally
     e.stopPropagation();
     openSlipFromRecord(record);
   }, { capture: true });
@@ -1769,7 +1829,7 @@
   function populateYears() {
     const now = new Date();
     const years = [];
-    for (let y = now.getFullYear() - 3; y <= now.getFullYear() + 1; y++) years.push(y);
+    for (let y = now.getFullYear() - 5; y <= now.getFullYear() + 5; y++) years.push(y);
     const opts = years.map(y => `<option value="${y}">${y}</option>`).join('');
     el('qr-q-year').innerHTML = opts;
     el('qr-a-year').innerHTML = opts;

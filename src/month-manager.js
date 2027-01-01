@@ -74,6 +74,7 @@
 
   /* Pull the server's month lists into this device. Returns { changed }. */
   async function reconcile() {
+    var previousMonth = state.current;
     var data = await request('/api/months');
     state.current = data.current || '';
     state.canManage = !!data.canManage;
@@ -92,7 +93,7 @@
       writeList(LS_SALES, sales);
       writeList(LS_INV, inventory);
     }
-    return { changed: changed };
+    return { changed: changed, currentMonthChanged: !!previousMonth && previousMonth !== state.current };
   }
 
   /* ── refreshing the page when months changed ── */
@@ -132,7 +133,7 @@
   async function checkMonths(isFirstCheck) {
     try {
       var result = await reconcile();
-      if (!result.changed) return;
+      if (!result.changed && !result.currentMonthChanged) return;
       if (isFirstCheck && reloadAllowed()) { reloadNow(); return; }
       if (!overlayOpen() && !userIsTyping() && reloadAllowed()) { reloadNow(); return; }
       showRefreshBar();

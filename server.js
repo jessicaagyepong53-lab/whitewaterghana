@@ -20,6 +20,16 @@ const multer = require('multer');
 const { Server } = require('socket.io');
 
 const {
+  validateLedgerPostings,
+  stampLedgerActor,
+} = require('./server/ledger-controls');
+const {
+  validateApprovalDecision,
+  normalizeClosedPeriods,
+  activeClosedPeriods,
+} = require('./server/p1-controls');
+
+const {
 
   connectDB,
 
@@ -1195,11 +1205,11 @@ async function logSecurityEvent({ userName, userRole, event, subject }) {
   } catch (_securityLogErr) { /* never block sign-in or a password change */ }
 }
 
-// The dashboard only ever shows the latest business activity, so older entries are removed as soon as a
-// new activity is logged (set ACTIVITY_KEEP_LATEST_ONLY=false in the server settings to keep full history).
+// Audit evidence is retained by default. Set ACTIVITY_KEEP_LATEST_ONLY=true only for a
+// deliberately configured retention policy; never for normal audit operation.
 // Security events (sign-ins, password changes) are never pruned here. Entries from the last 30 seconds
 // are left alone so an activity that is still being written is never cut in half.
-const ACTIVITY_KEEP_LATEST_ONLY = String(process.env.ACTIVITY_KEEP_LATEST_ONLY || 'true').toLowerCase() !== 'false';
+const ACTIVITY_KEEP_LATEST_ONLY = String(process.env.ACTIVITY_KEEP_LATEST_ONLY || 'false').toLowerCase() === 'true';
 const ACTIVITY_PRUNE_GRACE_MS = 30 * 1000;
 let lastPrunedActivityBatch = null;
 async function pruneOlderActivity(currentBatchId) {
@@ -1656,7 +1666,10 @@ async function getCollection(resource) {
 
 
 
-async function createApprovalRequest({ requestType, moduleName, recordId, submittedBy, reason, oldValues, newValues }) {
+async function createApprovalRequest({ requestType, moduleName, recordId, submittedBy, submittedUser, reason, oldValues, newValues }) {
+
+  const normalizedReason = String(reason || '').trim();
+  if (!normalizedReason) throw createError(400, 'A reason is required for every approval request');
 
   const doc = await Approval.create({
 
@@ -1667,6 +1680,9 @@ async function createApprovalRequest({ requestType, moduleName, recordId, submit
     record_id: recordId,
 
     submitted_by: submittedBy,
+    submitted_by_user_id: submittedUser && submittedUser.id ? submittedUser.id : null,
+    submitted_by_name: submittedUser && (submittedUser.name || submittedUser.email) ? (submittedUser.name || submittedUser.email) : null,
+    submitted_by_role: submittedUser && submittedUser.role ? submittedUser.role : null,
 
     reason,
 
@@ -2271,6 +2287,7 @@ mountQuarterlyReportRoutes(app, {
   getGridFSBucket,
   broadcastRealtimeUpdate,
   logActivity,
+  ensureCurrentMonthShared,
 });
 
 
@@ -2885,6 +2902,37 @@ app.get('/api/security-log', ensureAuthenticated, ensureRole('users'), async (re
   } catch (error) { next(error); }
 });
 
+app.get('/api/approvals', ensureAuthenticated, ensureRole('approvals'), async (_req, res, next) => {
+  try {
+    const rows = await Approval.find().sort({ submitted_at: -1, _id: -1 }).lean();
+    res.json({
+      items: rows.map((row) => ({
+        id: String(row._id),
+        requestType: row.request_type,
+        moduleName: row.module_name,
+        recordId: row.record_id ? String(row.record_id) : null,
+        submittedBy: row.submitted_by,
+        submittedByUserId: row.submitted_by_user_id ? String(row.submitted_by_user_id) : null,
+        submittedByName: row.submitted_by_name || null,
+        submittedByRole: row.submitted_by_role || null,
+        reason: row.reason,
+        status: row.status,
+        oldValues: row.old_values,
+        newValues: row.new_values,
+        decidedBy: row.decided_by,
+        decidedByUserId: row.decided_by_user_id ? String(row.decided_by_user_id) : null,
+        decidedByName: row.decided_by_name || null,
+        decidedByRole: row.decided_by_role || null,
+        decisionReason: row.decision_reason || null,
+        submittedAt: row.submitted_at,
+        decidedAt: row.decided_at,
+      })),
+    });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.get('/api/activity-log', ensureAuthenticated, ensureRole('dashboard'), async (req, res, next) => {
 
   try {
@@ -3293,7 +3341,8 @@ const ALLOWED_DATA_KEYS = [
   'ww_tax_records',
 
   'ww_bvc_notes',
-
+  'ww_closed_accounting_periods',
+  'ww_company_payment_accounts',
 ];
 
 
@@ -3653,9 +3702,20 @@ async function undoDefaultRightsGrantOnce() {
 }
 
 // Automatic new month: called on server start, hourly, and on every
-// /api/months request, so the first visit in a new month always finds it ready.
+// /api/months request. Only the actual current month is created.
 async function ensureCurrentMonthShared() {
-  const result = await ensureMonthExists(currentMonthKeyUtc());
+  const currentMonth = currentMonthKeyUtc();
+  const result = await ensureMonthExists(currentMonth);
+  for (const key of [SALES_MONTHS_LIST_KEY, INVENTORY_MONTHS_LIST_KEY]) {
+    const months = await readMonthList(key);
+    const visibleMonths = months.filter((month) => month <= currentMonth);
+    if (visibleMonths.length !== months.length) {
+      await writeMonthList(key, visibleMonths);
+      result.changed = true;
+      result.keys.push(key);
+    }
+  }
+  result.keys = Array.from(new Set(result.keys));
   if (result.changed && typeof broadcastRealtimeUpdate === 'function') {
     result.keys.forEach((key) => broadcastRealtimeUpdate({ key, source: null }));
   }
@@ -3751,15 +3811,16 @@ app.get('/api/suggestions', ensureAuthenticated, async (req, res, next) => {
 app.get('/api/months', ensureAuthenticated, async (req, res, next) => {
   try {
     await ensureCurrentMonthShared();
+    const currentMonth = currentMonthKeyUtc();
     const [sales, inventory, deleted] = await Promise.all([
       readMonthList(SALES_MONTHS_LIST_KEY),
       readMonthList(INVENTORY_MONTHS_LIST_KEY),
       readDeletedMonths(),
     ]);
     res.json({
-      current: currentMonthKeyUtc(),
-      sales,
-      inventory,
+      current: currentMonth,
+      sales: sales.filter((month) => month <= currentMonth),
+      inventory: inventory.filter((month) => month <= currentMonth),
       deleted: deleted.map((e) => e.month),
       canManage: canManageMonths(req.user),
     });
@@ -3838,6 +3899,7 @@ app.post('/api/months/:month/reopen', ensureAuthenticated, async (req, res, next
   try {
     const month = String(req.params.month || '').trim();
     if (!isValidMonthKey(month)) throw createError(400, 'Invalid month');
+    if (month > currentMonthKeyUtc()) throw createError(400, 'Future months are added automatically when the month begins.');
     await clearMonthTombstone(month);
     res.json({ ok: true, month });
   } catch (error) { next(error); }
@@ -3851,6 +3913,8 @@ const MANAGEMENT_ONLY_DATA_KEYS = new Set([
   'ww_accounting_data_v2', 'ww_tax_records',
   'ww_production_batches', 'ww_daily_production', 'ww_bom_data',
   'ww_cost_centre_budgets', 'ww_record_vault',
+  'ww_closed_accounting_periods',
+  'ww_company_payment_accounts',
 ]);
 const ENFORCE_DATA_KEY_ROLES = String(process.env.ENFORCE_DATA_KEY_ROLES || 'true').toLowerCase() !== 'false';
 function canAccessDataKey(user, key) {
@@ -3986,6 +4050,201 @@ app.get('/api/app-data/:key', ensureAuthenticated, async (req, res, next) => {
 });
 
 
+const CLOSED_ACCOUNTING_PERIODS_KEY = 'ww_closed_accounting_periods';
+
+function normalizeClosedAccountingPeriods(value) {
+  return normalizeClosedPeriods(value);
+}
+
+function stableAccountingRow(row) {
+  return JSON.stringify(row == null ? null : row);
+}
+
+async function readClosedAccountingPeriods() {
+  const doc = await AppData.findOne({ key: CLOSED_ACCOUNTING_PERIODS_KEY }).lean();
+  return normalizeClosedAccountingPeriods(doc && doc.data);
+}
+
+function assertClosedAccountingPeriodUnchanged(priorAccounting, incomingAccounting, closedPeriods) {
+  const activePeriods = activeClosedPeriods(closedPeriods);
+  if (!activePeriods.length) return;
+  const closed = new Set(activePeriods.map((row) => row.month));
+  const buckets = ['ledger', 'cashbook', 'salaries', 'assets'];
+
+  for (const bucket of buckets) {
+    const priorRows = Array.isArray(priorAccounting[bucket]) ? priorAccounting[bucket] : [];
+    const incomingRows = Array.isArray(incomingAccounting[bucket]) ? incomingAccounting[bucket] : [];
+    const priorClosed = priorRows.filter((row) => closed.has(String(row.date || row.month || '').slice(0, 7)));
+    const incomingClosed = incomingRows.filter((row) => closed.has(String(row.date || row.month || '').slice(0, 7)));
+    const priorKeys = priorClosed.map(stableAccountingRow).sort();
+    const incomingKeys = incomingClosed.map(stableAccountingRow).sort();
+    if (JSON.stringify(priorKeys) !== JSON.stringify(incomingKeys)) {
+      const month = priorClosed.concat(incomingClosed)
+        .map((row) => String(row.date || row.month || '').slice(0, 7))
+        .find((value) => closed.has(value)) || 'closed period';
+      throw createError(409, `${month} is closed. Reopen the period before adding or changing accounting records.`);
+    }
+  }
+}
+
+const COMPANY_PAYMENT_ACCOUNTS_KEY = 'ww_company_payment_accounts';
+
+function normalizeCompanyPaymentAccounts(value) {
+  const source = Array.isArray(value)
+    ? value
+    : (value && typeof value === 'object' && Array.isArray(value.accounts) ? value.accounts : []);
+  return source
+    .filter((row) => row && typeof row === 'object')
+    .map((row) => ({
+      id: String(row.id || ''),
+      type: ['bank', 'momo'].includes(String(row.type || '').trim().toLowerCase())
+        ? String(row.type).trim().toLowerCase()
+        : 'bank',
+      provider: String(row.provider || '').trim(),
+      accountName: String(row.accountName || '').trim(),
+      accountNumber: String(row.accountNumber || '').replace(/\s+/g, '').trim(),
+      branch: String(row.branch || '').trim(),
+      currency: String(row.currency || 'GH₵').trim(),
+      status: String(row.status || 'Active').trim(),
+      createdAt: row.createdAt || null,
+      updatedAt: row.updatedAt || null,
+      updatedByName: row.updatedByName || null,
+    }))
+    .filter((row) => row.provider && row.accountName && row.accountNumber);
+}
+
+app.get('/api/company-payment-accounts', ensureAuthenticated, ensureRole('accounting'), async (_req, res, next) => {
+  try {
+    const doc = await AppData.findOne({ key: COMPANY_PAYMENT_ACCOUNTS_KEY }).lean();
+    res.json({ accounts: normalizeCompanyPaymentAccounts(doc && doc.data) });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.put('/api/company-payment-accounts', ensureAuthenticated, ensureRole('accounting'), async (req, res, next) => {
+  try {
+    const incoming = normalizeCompanyPaymentAccounts(req.body && req.body.accounts);
+    const existingDoc = await AppData.findOne({ key: COMPANY_PAYMENT_ACCOUNTS_KEY }).lean();
+    const existing = normalizeCompanyPaymentAccounts(existingDoc && existingDoc.data);
+    const existingById = new Map(existing.map((row) => [row.id, row]));
+    const now = nowIso();
+    const seenNumbers = new Set();
+    const incomingIds = new Set(incoming.map((row) => row.id).filter(Boolean));
+    const removed = existing.filter((row) => !incomingIds.has(row.id));
+    if (removed.length) {
+      throw createError(409, 'Company payment accounts cannot be deleted. Set a record to inactive instead.');
+    }
+
+    const accounts = incoming.map((row) => {
+      if (!row.accountNumber || !row.provider || !row.accountName) {
+        throw createError(400, 'Payment account provider, account name and account number are required');
+      }
+      if (seenNumbers.has(`${row.type}:${row.accountNumber}`)) {
+        throw createError(409, 'Duplicate payment account number');
+      }
+      seenNumbers.add(`${row.type}:${row.accountNumber}`);
+
+      const old = row.id ? existingById.get(row.id) : null;
+
+      return {
+        ...row,
+        id: old ? old.id : `PAY-${crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`}`,
+        createdAt: old ? (old.createdAt || now) : now,
+        updatedAt: now,
+        updatedByName: req.user.name || req.user.email,
+      };
+    });
+
+    await AppData.updateOne(
+      { key: COMPANY_PAYMENT_ACCOUNTS_KEY },
+      { key: COMPANY_PAYMENT_ACCOUNTS_KEY, data: accounts },
+      { upsert: true },
+    );
+    await logActivity({
+      req,
+      action: 'update',
+      entityType: 'companyPaymentAccounts',
+      entityId: COMPANY_PAYMENT_ACCOUNTS_KEY,
+      details: `Updated ${accounts.length} company payment account(s)`,
+    });
+    res.json({ ok: true, accounts });
+  } catch (error) {
+    next(error);
+  }
+});
+
+require('./server/accounting-reconciliations').mountAccountingReconciliationRoutes(app, {
+  ensureAuthenticated,
+  ensureRole,
+  AppData,
+  logActivity,
+  nowIso,
+  createError,
+  normalizeCompanyPaymentAccounts,
+});
+
+app.get('/api/accounting/periods', ensureAuthenticated, ensureRole('accounting'), async (_req, res, next) => {
+  try {
+    res.json({ periods: await readClosedAccountingPeriods() });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/accounting/periods/:month/close', ensureAuthenticated, ensureRole('accounting'), async (req, res, next) => {
+  try {
+    const month = String(req.params.month || '').trim();
+    if (!/^\d{4}-\d{2}$/.test(month)) throw createError(400, 'Invalid accounting period');
+    const reason = String(req.body.reason || '').trim();
+    if (!reason) throw createError(400, 'A closing reason is required');
+    const periods = await readClosedAccountingPeriods();
+    if (periods.some((row) => row.month === month && !row.reopenedAt)) throw createError(409, `${month} is already closed`);
+    periods.push({
+      month,
+      reason,
+      closedAt: nowIso(),
+      closedByName: req.user.name || req.user.email,
+      closedByRole: req.user.role,
+      reopenedAt: null,
+      reopenedByName: null,
+    });
+    await AppData.updateOne(
+      { key: CLOSED_ACCOUNTING_PERIODS_KEY },
+      { key: CLOSED_ACCOUNTING_PERIODS_KEY, data: periods },
+      { upsert: true },
+    );
+    await logActivity({ req, action: 'update', entityType: 'accountingPeriods', entityId: month, details: `closed: ${reason}` });
+    res.json({ ok: true, periods });
+  } catch (error) {
+    next(error);
+  }
+});
+
+app.post('/api/accounting/periods/:month/reopen', ensureAuthenticated, ensureRole('accounting'), async (req, res, next) => {
+  try {
+    const month = String(req.params.month || '').trim();
+    if (!/^\d{4}-\d{2}$/.test(month)) throw createError(400, 'Invalid accounting period');
+    const reason = String(req.body.reason || '').trim();
+    if (!reason) throw createError(400, 'A reopening reason is required');
+    const periods = await readClosedAccountingPeriods();
+    const existing = periods.find((row) => row.month === month && !row.reopenedAt);
+    if (!existing) throw createError(404, `${month} is not closed`);
+    existing.reopenedAt = nowIso();
+    existing.reopenedByName = req.user.name || req.user.email;
+    existing.reopenedReason = reason;
+    await AppData.updateOne(
+      { key: CLOSED_ACCOUNTING_PERIODS_KEY },
+      { key: CLOSED_ACCOUNTING_PERIODS_KEY, data: periods },
+      { upsert: true },
+    );
+    await logActivity({ req, action: 'update', entityType: 'accountingPeriods', entityId: month, details: `reopened: ${reason}` });
+    res.json({ ok: true, periods });
+  } catch (error) {
+    next(error);
+  }
+});
+
 app.put('/api/app-data/:key', ensureAuthenticated, async (req, res, next) => {
 
   try {
@@ -4003,13 +4262,22 @@ app.put('/api/app-data/:key', ensureAuthenticated, async (req, res, next) => {
     // Month manager: a device that still holds a deleted month must not bring it back.
     if (key === 'ww_sales_months' || key === 'ww_inventory_months') {
       const deletedMonths = await getDeletedMonthSet();
-      if (deletedMonths.size && req.body && Array.isArray(req.body.data)) {
-        req.body.data = req.body.data.filter((m) => !deletedMonths.has(String(m)));
+      if (req.body && Array.isArray(req.body.data)) {
+        const currentMonth = currentMonthKeyUtc();
+        req.body.data = req.body.data
+          .map(String)
+          .filter((month) => isValidMonthKey(month) && month <= currentMonth && !deletedMonths.has(month));
       }
     } else {
       const monthKeyMatch = /^ww_(?:sales|inventory)_(\d{4}-\d{2})$/.exec(String(key));
       if (monthKeyMatch && (await getDeletedMonthSet()).has(monthKeyMatch[1])) {
         return res.status(409).json({ ok: false, code: 'MONTH_DELETED', message: `${monthKeyMatch[1]} was deleted by the CEO or a manager. Refresh the page to continue.` });
+      }
+      if (monthKeyMatch && monthKeyMatch[1] > currentMonthKeyUtc()) {
+        const existingMonth = await AppData.findOne({ key }).select('_id').lean();
+        if (!existingMonth) {
+          return res.status(400).json({ ok: false, code: 'FUTURE_MONTH', message: 'Future months are added automatically when the month begins.' });
+        }
       }
     }
 
@@ -4382,6 +4650,32 @@ app.put('/api/app-data/:key', ensureAuthenticated, async (req, res, next) => {
     const priorDocForActivity = await AppData.findOne({ key }).lean();
 
     const priorDataForActivity = priorDocForActivity && priorDocForActivity.data;
+
+    if (key === 'ww_accounting_data_v2') {
+      const priorAccounting = priorDataForActivity && typeof priorDataForActivity === 'object'
+        ? priorDataForActivity
+        : {};
+      const incomingAccounting = req.body.data && typeof req.body.data === 'object'
+        ? req.body.data
+        : {};
+
+      const closedPeriods = await readClosedAccountingPeriods();
+      assertClosedAccountingPeriodUnchanged(priorAccounting, incomingAccounting, closedPeriods);
+
+      try {
+        validateLedgerPostings(
+          Array.isArray(priorAccounting.ledger) ? priorAccounting.ledger : [],
+          Array.isArray(incomingAccounting.ledger) ? incomingAccounting.ledger : [],
+        );
+      } catch (postingError) {
+        throw createError(409, postingError.message);
+      }
+
+      incomingAccounting.ledger = stampLedgerActor(
+        Array.isArray(incomingAccounting.ledger) ? incomingAccounting.ledger : [],
+        req.user,
+      );
+    }
 
     const normalized = normalizeSalesMonthPayload(key, req.body.data);
 
@@ -6269,8 +6563,8 @@ app.delete('/api/:resource/:id', ensureAuthenticated, async (req, res, next) => 
         recordId: record._id,
 
         submittedBy: `${req.user.name} (${req.user.role})`,
-
-        reason: req.body.reason || 'Delete request submitted from application',
+        submittedUser: req.user,
+        reason: req.body.reason,
 
         oldValues: record,
 
@@ -6655,24 +6949,58 @@ app.post('/api/approvals/:id/decision', ensureAuthenticated, ensureRole('approva
     const approvalId = req.params.id;
 
     const decision = String(req.body.decision);
+    const decisionReason = String(req.body.reason || req.body.decisionReason || '').trim();
 
     const timestamp = nowIso();
+    const approval = await Approval.findById(approvalId).lean();
+    try {
+      validateApprovalDecision({ decision, reason: decisionReason, approval, actor: req.user });
+    } catch (controlError) {
+      const message = controlError.message;
+      if (message === 'Approval request not found') throw createError(404, message);
+      if (message.includes('cannot approve')) throw createError(403, message);
+      if (message.includes('already been decided')) throw createError(409, message);
+      throw createError(400, message);
+    }
 
 
 
     if (decision === 'approve') {
 
       await applyApprovalMutation(approvalId);
-
-      await Approval.updateOne({ _id: approvalId }, { status: 'Approved', decided_by: req.user.name, decided_at: timestamp });
+      await Approval.updateOne({ _id: approvalId }, {
+        status: 'Approved',
+        decided_by: req.user.name,
+        decided_by_user_id: req.user.id,
+        decided_by_name: req.user.name,
+        decided_by_role: req.user.role,
+        decision_reason: decisionReason,
+        decided_at: timestamp,
+      });
 
     } else if (decision === 'reject') {
 
-      await Approval.updateOne({ _id: approvalId }, { status: 'Rejected', decided_by: req.user.name, decided_at: timestamp });
+      await Approval.updateOne({ _id: approvalId }, {
+        status: 'Rejected',
+        decided_by: req.user.name,
+        decided_by_user_id: req.user.id,
+        decided_by_name: req.user.name,
+        decided_by_role: req.user.role,
+        decision_reason: decisionReason,
+        decided_at: timestamp,
+      });
 
     } else {
 
-      await Approval.updateOne({ _id: approvalId }, { status: 'Clarification Requested', decided_by: req.user.name, decided_at: timestamp });
+      await Approval.updateOne({ _id: approvalId }, {
+        status: 'Clarification Requested',
+        decided_by: req.user.name,
+        decided_by_user_id: req.user.id,
+        decided_by_name: req.user.name,
+        decided_by_role: req.user.role,
+        decision_reason: decisionReason,
+        decided_at: timestamp,
+      });
 
     }
 
@@ -6682,7 +7010,13 @@ app.post('/api/approvals/:id/decision', ensureAuthenticated, ensureRole('approva
 
     await refreshInventoryStatuses();
 
-    await logActivity({ req, action: 'update', entityType: 'approvals', entityId: approvalId, details: decision });
+    await logActivity({
+      req,
+      action: 'update',
+      entityType: 'approvals',
+      entityId: approvalId,
+      details: `${decision}: ${decisionReason}`,
+    });
     res.json({ ok: true });
 
   } catch (error) { next(error); }
@@ -8512,7 +8846,7 @@ if (!process.env.VERCEL) {
     server.listen(PORT, () => {
 
       console.log(`Server running on port ${PORT}`);
-      // Automatic new month: on start, then hourly (also done on every /api/months call).
+      // Automatic new month: on start, hourly, and every /api/months call.
       undoDefaultRightsGrantOnce().then((r) => { if (r && r.ran) console.log('[Rights] took back edit/delete rights from ' + r.updated + ' supervisor/staff account(s)'); }).catch((err) => console.error('[Rights] undo failed:', err && err.message));
       ensureCurrentMonthShared().catch((err) => console.error('[Months] auto-add failed:', err && err.message));
       const monthTimer = setInterval(() => {

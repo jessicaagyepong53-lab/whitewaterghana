@@ -5,7 +5,7 @@
    before (after script.js, so the CEO/Manager role gate can read the
    cached role before this file runs):
 
-     <script src="../src/script.js?v=20260704u"></script>
+     <script src="../src/script.js?v=20270101a"></script>
      <script src="../src/assistant.js?v=5"></script>
      <script src="../src/conn-status.js?v=1"></script>
 

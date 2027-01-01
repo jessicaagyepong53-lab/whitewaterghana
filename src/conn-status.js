@@ -32,7 +32,7 @@
    2. Add it to every ops page AFTER script.js, e.g. in dashboard.html
       (and any other pages/*.html you want it on):
 
-        <script src="../src/script.js?v=20260704u"></script>
+        <script src="../src/script.js?v=20270101a"></script>
         <script src="../src/conn-status.js?v=1"></script>
 
    3. The CSS for this banner lives in src/script.css (already appended).

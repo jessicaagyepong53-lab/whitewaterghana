@@ -61,6 +61,7 @@
       <button class="tab-btn" data-tab="staff-actions" onclick="switchTab('um','staff-actions')"><i class="fa-solid fa-user-clock"></i> Staff Actions</button>
       <button class="tab-btn" data-tab="trash-bin" onclick="switchTab('um','trash-bin')"><i class="fa-solid fa-trash-can"></i> Trash Bin</button>
       <button class="tab-btn" data-tab="security" onclick="switchTab('um','security')"><i class="fa-solid fa-shield-halved"></i> Security</button>
+      <button class="tab-btn" data-tab="company-accounts" onclick="switchTab('um','company-accounts')"><i class="fa-solid fa-building-columns"></i> Company Accounts</button>
     </div>
     <div id="um-tab-users-list" class="tab-panel tab-active">
       <table class="data-table">
@@ -121,6 +122,25 @@
           <tr><td colspan="4" style="color:#64748b;text-align:center;padding:20px">No security activity yet.</td></tr>
         </tbody>
       </table>
+    </div>
+    <div id="um-tab-company-accounts" class="tab-panel">
+      <div class="info-box" style="margin-bottom:12px">
+        <p><i class="fa-solid fa-circle-info"></i> Add the company’s bank or Mobile Money accounts. Accounts remain available for future reconciliation and payments; use <strong>Inactive</strong> instead of deleting them.</p>
+      </div>
+      <div style="overflow-x:auto">
+        <table class="data-table">
+          <thead>
+            <tr><th>Type</th><th>Bank / Provider</th><th>Account Name</th><th>Account Number / MoMo Number</th><th>Branch</th><th>Currency</th><th>Status</th><th>Last Updated</th></tr>
+          </thead>
+          <tbody id="company-accounts-tbody">
+            <tr><td colspan="8" style="text-align:center;color:#64748b;padding:20px">Loading accounts...</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="table-tools table-tools-bottom">
+        <button type="button" class="btn-secondary" id="company-account-add-btn"><i class="fa-solid fa-plus"></i> Add Account</button>
+        <button type="button" class="btn-primary" id="company-account-save-btn"><i class="fa-solid fa-floppy-disk"></i> Save Accounts</button>
+      </div>
     </div>
     <div id="um-tab-trash-bin" class="tab-panel">
       <div class="info-box" style="margin-bottom:16px">
@@ -228,8 +248,122 @@
     </div>
   </div>
 </main>
-<script src="../src/script.js?v=20261225e"></script>
+<script src="../src/script.js?v=20270101e"></script>
+<script src="../src/button-tips.js?v=20270101b"></script>
 <script src="../src/conn-status.js?v=20261029a"></script>
+<script>
+(function initCompanyAccounts() {
+  'use strict';
+  const tbody = document.getElementById('company-accounts-tbody');
+  const addBtn = document.getElementById('company-account-add-btn');
+  const saveBtn = document.getElementById('company-account-save-btn');
+  if (!tbody || !addBtn || !saveBtn) return;
+
+  let accounts = [];
+  const escapeHtml = (value) => String(value ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+
+  function render() {
+    if (!accounts.length) {
+      tbody.innerHTML = '<tr><td colspan="8" style="text-align:center;color:#64748b;padding:20px">No company accounts have been added.</td></tr>';
+      return;
+    }
+    tbody.innerHTML = accounts.map((account, index) => `
+      <tr data-company-account-index="${index}">
+        <td><select data-account-field="type">
+          <option value="bank" ${account.type === 'bank' ? 'selected' : ''}>Bank</option>
+          <option value="momo" ${account.type === 'momo' ? 'selected' : ''}>Mobile Money</option>
+        </select></td>
+        <td><input type="text" data-account-field="provider" value="${escapeHtml(account.provider || '')}" placeholder="e.g. GCB, MTN MoMo"></td>
+        <td><input type="text" data-account-field="accountName" value="${escapeHtml(account.accountName || '')}" placeholder="White Water Wells Ltd"></td>
+        <td><input type="text" data-account-field="accountNumber" value="${escapeHtml(account.accountNumber || '')}" placeholder="Account or MoMo number"></td>
+        <td><input type="text" data-account-field="branch" value="${escapeHtml(account.branch || '')}" placeholder="Branch (optional)"></td>
+        <td><input type="text" data-account-field="currency" value="${escapeHtml(account.currency || 'GH₵')}" style="max-width:80px"></td>
+        <td><select data-account-field="status">
+          <option value="Active" ${account.status !== 'Inactive' ? 'selected' : ''}>Active</option>
+          <option value="Inactive" ${account.status === 'Inactive' ? 'selected' : ''}>Inactive</option>
+        </select></td>
+        <td style="color:#64748b;font-size:.82rem">${escapeHtml(account.updatedAt ? new Date(account.updatedAt).toLocaleString('en-GH') : 'Not saved')}</td>
+      </tr>`).join('');
+  }
+
+  async function load() {
+    try {
+      const response = await fetch((typeof API_BASE === 'string' ? API_BASE : '') + '/api/company-payment-accounts', {
+        credentials: 'include',
+        cache: 'no-store',
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || 'Could not load company accounts');
+      accounts = Array.isArray(data.accounts) ? data.accounts : [];
+      render();
+    } catch (error) {
+      tbody.innerHTML = `<tr><td colspan="8" style="text-align:center;color:#b91c1c;padding:20px">${escapeHtml(error.message)}</td></tr>`;
+    }
+  }
+
+  tbody.addEventListener('input', syncRow);
+  tbody.addEventListener('change', syncRow);
+
+  function syncRow(event) {
+    const field = event.target.closest('[data-account-field]');
+    const row = event.target.closest('[data-company-account-index]');
+    if (!field || !row) return;
+    const index = Number(row.dataset.companyAccountIndex);
+    if (!accounts[index]) return;
+    accounts[index][field.dataset.accountField] = field.value;
+  }
+
+  addBtn.addEventListener('click', () => {
+    accounts.push({
+      id: '',
+      type: 'bank',
+      provider: '',
+      accountName: 'WHITE WATER WELLS LTD',
+      accountNumber: '',
+      branch: '',
+      currency: 'GH₵',
+      status: 'Active',
+      updatedAt: null,
+    });
+    render();
+    const first = tbody.querySelector('tr:last-child [data-account-field="provider"]');
+    if (first) first.focus();
+  });
+
+  saveBtn.addEventListener('click', async () => {
+    for (const account of accounts) {
+      if (!String(account.provider || '').trim()
+        || !String(account.accountName || '').trim()
+        || !String(account.accountNumber || '').trim()) {
+        window.alert('Provider, account name and account number are required.');
+        return;
+      }
+    }
+    saveBtn.disabled = true;
+    try {
+      const response = await fetch((typeof API_BASE === 'string' ? API_BASE : '') + '/api/company-payment-accounts', {
+        method: 'PUT',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ accounts }),
+      });
+      const data = await response.json();
+      if (!response.ok) throw new Error(data.message || 'Could not save company accounts');
+      accounts = Array.isArray(data.accounts) ? data.accounts : [];
+      render();
+      window.alert('Company payment accounts saved.');
+    } catch (error) {
+      window.alert(error.message);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  load();
+})();
+</script>
 <script>
 (function() {
   const ACCESS_LEVELS = {

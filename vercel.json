@@ -31,6 +31,9 @@
       ]
     }
   ],
+  "crons": [
+    { "path": "/api/reports/cron", "schedule": "15 0 * * *" }
+  ],
   "routes": [
     { "src": "/src/(.*)", "dest": "/src/$1" },
     { "src": "/images/(.*)", "dest": "/images/$1" },

@@ -271,7 +271,8 @@
   <footer class="bvc-disclaimer" id="bvc-disclaimer"></footer>
 </div>
 
-<script src="../src/script.js?v=20261225e"></script>
+<script src="../src/script.js?v=20270101e"></script>
+<script src="../src/button-tips.js?v=20270101b"></script>
 <!-- Defines window.getSeasonMeta()/getSeasonalOutlookContext() — general
      demand-season data used below in buildAutoReason() so a revenue swing
      can be attributed to season, not left unexplained. This script only
@@ -1249,6 +1250,10 @@
     var series = computeMonthlySeries();
     snapshotModel = buildSnapshot(series);
     byYear = buildByYear(series);
+    var currentYear = String(new Date().getFullYear());
+    if (!byYear[currentYear]) {
+      byYear[currentYear] = { year: currentYear, months: {}, revenue: 0, expense: 0, net: 0 };
+    }
     years = Object.keys(byYear).sort();
     firstDataMonthKey = series.length ? series[0].key : null;
     var now = new Date();

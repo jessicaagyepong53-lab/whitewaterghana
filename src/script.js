@@ -1669,6 +1669,10 @@ async function clearSalesBrowserCacheIfServerEmpty() {
 		if (!res.ok) return false;
 		const json = await res.json();
 		if (Array.isArray(json?.data) && json.data.length > 0) return false;
+		// Do not erase browser-side history merely because the server list is empty.
+		// The month payload keys are reconciled independently below.
+		const hasRecoveredSalesHistory = recoverSalesMonthsFromStorage().length > 0;
+		if (hasRecoveredSalesHistory) return false;
 		const keysToRemove = [];
 		for (let i = 0; i < localStorage.length; i += 1) {
 			const key = localStorage.key(i);
@@ -1696,9 +1700,12 @@ async function reloadSalesMonthsFromServerHard() {
 		const serverMonths = Array.isArray(monthsJson?.data)
 			? monthsJson.data.filter((m) => /^\d{4}-\d{2}$/.test(String(m)))
 			: [];
-		const monthSet = new Set(serverMonths);
+		const localMonths = recoverSalesMonthsFromStorage();
+		const mergedMonths = Array.from(new Set([...serverMonths, ...localMonths])).sort();
+		const monthSet = new Set(mergedMonths);
 
-		try { localStorage.setItem(MONTHS_KEY, JSON.stringify(serverMonths)); } catch (_e) { /* ignore */ }
+		try { localStorage.setItem(MONTHS_KEY, JSON.stringify(mergedMonths)); } catch (_e) { /* ignore */ }
+		syncToServer(MONTHS_KEY, mergedMonths);
 
 		const keysToRemove = [];
 		for (let i = 0; i < localStorage.length; i += 1) {
@@ -1717,7 +1724,7 @@ async function reloadSalesMonthsFromServerHard() {
 			try { localStorage.removeItem(k); } catch (_e) { /* ignore */ }
 		});
 
-		for (const month of serverMonths) {
+		for (const month of mergedMonths) {
 			const key = monthStorageKey(month);
 			try {
 				const res = await fetch(API_BASE + '/api/app-data/' + encodeURIComponent(key), { credentials: 'include', cache: 'no-store' });
@@ -3263,6 +3270,23 @@ function injectStoreLink() {
 	else nav.appendChild(storeLink);
 }
 
+function loadSystemGuide() {
+	if (!document.body.classList.contains('ops-page') || document.getElementById('ww-system-guide-script')) return;
+	const guideScript = document.createElement('script');
+	guideScript.id = 'ww-system-guide-script';
+	const guidePath = window.location.pathname.includes('/pages/') ? '../src/system-guide.js?v=20270101c' : 'src/system-guide.js?v=20270101c';
+	guideScript.src = new URL(guidePath, window.location.href).href;
+	guideScript.onload = () => {
+		if (!window.WWSystemGuide || typeof window.WWSystemGuide.mount !== 'function') {
+			console.error('System Guide loaded without its mount function.');
+			return;
+		}
+		window.WWSystemGuide.mount({ role: window.__wwUserRole || window.__wwCurrentUser?.role || 'staff' });
+	};
+	guideScript.onerror = () => console.error('Could not load the System Guide.');
+	document.head.appendChild(guideScript);
+}
+
 function toRoleLabel(role) {
 	const raw = String(role || '').trim();
 	if (!raw) return 'User';
@@ -4299,6 +4323,7 @@ async function initDashboardPage() {
 	};
 	const collectDashboardYears = () => {
 		const years = new Set();
+		years.add(new Date().getFullYear());
 		recoverSalesMonthsFromStorage().forEach((month) => {
 			if (/^\d{4}-\d{2}$/.test(month)) years.add(Number(month.slice(0, 4)));
 		});
@@ -5314,12 +5339,10 @@ async function initInventoryPage() {
 	await syncInventoryMonthsIndex();
 	const now = new Date();
 	const thisMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-	const initialMonths = getInventoryMonths();
-	if (!initialMonths.length) saveInventoryMonths([thisMonth]);
-	let currentInventoryMonth = initialMonths.includes(thisMonth)
-		? thisMonth
-		: (initialMonths[initialMonths.length - 1] || thisMonth);
+	const initialMonths = getInventoryMonths().filter((month) => month <= thisMonth);
+	let currentInventoryMonth = thisMonth;
 	ensureInventoryMonthExists(currentInventoryMonth);
+	if (!initialMonths.includes(thisMonth)) await syncInventoryMonthsIndex();
 
 	let rawMaterials = [];
 	let finishedProducts = [];
@@ -5553,8 +5576,12 @@ async function initInventoryPage() {
 	const renderInventoryMonthOptions = (options) => {
 		const opts = options || {};
 		if (!monthSelect) return;
-		const allMonths = getInventoryMonths();
-		const years = [...new Set(allMonths.map((m) => Number(String(m).slice(0, 4))).filter(Number.isFinite))].sort((a, b) => a - b);
+		const currentMonthKey = getTodayDateStr().slice(0, 7);
+		const allMonths = getInventoryMonths().filter((month) => month <= currentMonthKey);
+		const years = [...new Set([
+			new Date().getFullYear(),
+			...allMonths.map((m) => Number(String(m).slice(0, 4))).filter(Number.isFinite),
+		])].sort((a, b) => a - b);
 		const hasMultiYear = years.length > 1;
 		if (yearSelect && yearLabel) {
 			yearSelect.style.display = hasMultiYear ? '' : 'none';
@@ -5867,7 +5894,8 @@ async function initInventoryPage() {
 			const nextYear = Number(yearSelect.value);
 			if (!Number.isFinite(nextYear)) return;
 			selectedInventoryYear = nextYear;
-			const monthsForYear = getInventoryMonths().filter((m) => Number(String(m).slice(0, 4)) === selectedInventoryYear);
+			const currentMonthKey = getTodayDateStr().slice(0, 7);
+			const monthsForYear = getInventoryMonths().filter((m) => m <= currentMonthKey && Number(String(m).slice(0, 4)) === selectedInventoryYear);
 			if (!monthsForYear.length) return;
 			await loadInventoryMonthState(monthsForYear[monthsForYear.length - 1]);
 			renderInventoryMonthOptions({ preserveCurrent: true });
@@ -5899,6 +5927,10 @@ async function initInventoryPage() {
 			const monthNum = Number(month.slice(5, 7));
 			if (monthNum < 1 || monthNum > 12) {
 				showToast(`"${month.slice(5, 7)}" is not a real month. The month part must be 01 to 12.`, 'warning', 'fa-triangle-exclamation', 7000);
+				return;
+			}
+			if (month > getTodayDateStr().slice(0, 7)) {
+				showToast('Future months appear automatically when the month begins. You can add the current month or a past month.', 'warning', 'fa-triangle-exclamation', 7000);
 				return;
 			}
 			if (yearNum < 2020 || yearNum > now0.getFullYear() + 1) {
@@ -6441,7 +6473,10 @@ let currentSalesMonth = '';
 function getSalesMonths() {
 	try {
 		const parsed = JSON.parse(localStorage.getItem(MONTHS_KEY) || '[]');
-		return Array.isArray(parsed) ? parsed : [];
+		const currentMonth = getTodayDateStr().slice(0, 7);
+		return Array.isArray(parsed)
+			? parsed.map(String).filter((month) => /^\d{4}-\d{2}$/.test(month) && month <= currentMonth)
+			: [];
 	} catch (_e) {
 		return [];
 	}
@@ -6476,14 +6511,15 @@ function getAvailableInvoiceProducts(preferredProduct) {
 
 function recoverSalesMonthsFromStorage() {
 	const existing = getSalesMonths();
+	const currentMonth = getTodayDateStr().slice(0, 7);
 	const recovered = new Set(existing);
 	for (let i = 0; i < localStorage.length; i += 1) {
 		const key = localStorage.key(i);
 		if (!key) continue;
 		const match = /^ww_sales_(\d{4}-\d{2})$/.exec(key);
-		if (match && match[1]) recovered.add(match[1]);
+		if (match && match[1] && match[1] <= currentMonth) recovered.add(match[1]);
 	}
-	const merged = Array.from(recovered).sort();
+	const merged = Array.from(recovered).filter((month) => month <= currentMonth).sort();
 	if (merged.length !== existing.length || merged.some((m, idx) => m !== existing[idx])) {
 		saveSalesMonths(merged);
 	}
@@ -7114,13 +7150,9 @@ function loadSalesDataFromStorage() {
 
 	/* Pick the month to display */
 	if (!currentSalesMonth) {
-		const now = new Date();
-		const thisMonth = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
-		const allMonths = getSalesMonths();
-		currentSalesMonth = allMonths.includes(thisMonth) ? thisMonth : (allMonths[allMonths.length - 1] || thisMonth);
-		if (!allMonths.length) {
-			ensureMonthExists(thisMonth);
-		}
+		const thisMonth = getTodayDateStr().slice(0, 7);
+		ensureMonthExists(thisMonth);
+		currentSalesMonth = thisMonth;
 	}
 
 	loadMonthData(currentSalesMonth);
@@ -7908,7 +7940,10 @@ async function initSalesInvoicesPage() {
 		const opts = options || {};
 		if (!monthSelect) return;
 		const allMonths = getSalesMonths();
-		const years = [...new Set(allMonths.map((m) => Number(String(m).slice(0, 4))).filter(Number.isFinite))].sort((a, b) => a - b);
+		const years = [...new Set([
+			new Date().getFullYear(),
+			...allMonths.map((m) => Number(String(m).slice(0, 4))).filter(Number.isFinite),
+		])].sort((a, b) => a - b);
 		const hasMultiYear = years.length > 1;
 		if (yearSelect && yearLabel) {
 			yearSelect.style.display = hasMultiYear ? '' : 'none';
@@ -7985,6 +8020,10 @@ async function initSalesInvoicesPage() {
 			const monthNum = Number(month.slice(5, 7));
 			if (monthNum < 1 || monthNum > 12) {
 				showToast(`"${month.slice(5, 7)}" is not a real month. The month part must be 01 to 12.`, 'warning', 'fa-triangle-exclamation', 7000);
+				return;
+			}
+			if (month > getTodayDateStr().slice(0, 7)) {
+				showToast('Future months appear automatically when the month begins. You can add the current month or a past month.', 'warning', 'fa-triangle-exclamation', 7000);
 				return;
 			}
 			if (yearNum < 2020 || yearNum > now0.getFullYear() + 1) {
@@ -9886,6 +9925,87 @@ function initAccountingPage() {
 	}
 
 	loadAccountingDataFromStorage();
+	let closedAccountingPeriods = [];
+	let reconciliationCompanyAccounts = [];
+	let reconciliationHistory = [];
+	let reconciliationLoadError = '';
+	let reconciliationDataLoaded = false;
+
+	const getAccountingPeriodMonth = () => {
+		const input = document.getElementById('acc-entry-month-select');
+		const value = input ? String(input.value || '').trim() : '';
+		return /^\d{4}-\d{2}$/.test(value) ? value : '';
+	};
+
+	const refreshAccountingPeriodControls = () => {
+		const month = getAccountingPeriodMonth();
+		const isClosed = !!month && closedAccountingPeriods.some((row) => row.month === month);
+		const status = document.getElementById('acc-period-status');
+		const closeBtn = document.getElementById('acc-period-close-btn');
+		const reopenBtn = document.getElementById('acc-period-reopen-btn');
+		if (status) {
+			status.textContent = isClosed ? `${month} CLOSED` : (month ? `${month} OPEN` : 'Select a period');
+			status.className = `badge ${isClosed ? 'badge-red' : 'badge-green'}`;
+		}
+		if (closeBtn) closeBtn.style.display = isClosed ? 'none' : '';
+		if (reopenBtn) reopenBtn.style.display = isClosed ? '' : 'none';
+	};
+
+	const loadClosedAccountingPeriods = async () => {
+		try {
+			const response = await fetch((typeof API_BASE === 'string' ? API_BASE : '') + '/api/accounting/periods', {
+				credentials: 'include',
+				cache: 'no-store',
+			});
+			if (!response.ok) return;
+			const data = await response.json();
+			closedAccountingPeriods = Array.isArray(data.periods) ? data.periods : [];
+			refreshAccountingPeriodControls();
+		} catch (_e) { /* keep local UI usable */ }
+	};
+
+	document.getElementById('acc-entry-month-select')?.addEventListener('change', refreshAccountingPeriodControls);
+	document.getElementById('acc-period-close-btn')?.addEventListener('click', async () => {
+		const month = getAccountingPeriodMonth();
+		if (!month) return;
+		const reason = window.prompt(`Enter a reason for closing ${month}:`);
+		if (!reason || !reason.trim()) return;
+		try {
+			const response = await fetch((typeof API_BASE === 'string' ? API_BASE : '') + `/api/accounting/periods/${encodeURIComponent(month)}/close`, {
+				method: 'POST',
+				credentials: 'include',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ reason: reason.trim() }),
+			});
+			const data = await response.json().catch(() => ({}));
+			if (!response.ok) throw new Error(data.message || 'Could not close the period');
+			await loadClosedAccountingPeriods();
+			showToast(`${month} closed successfully.`, 'success');
+		} catch (error) {
+			showToast(error.message || 'Could not close the period.', 'error');
+		}
+	});
+	document.getElementById('acc-period-reopen-btn')?.addEventListener('click', async () => {
+		const month = getAccountingPeriodMonth();
+		if (!month) return;
+		const reason = window.prompt(`Enter a reason for reopening ${month}:`);
+		if (!reason || !reason.trim()) return;
+		try {
+			const response = await fetch((typeof API_BASE === 'string' ? API_BASE : '') + `/api/accounting/periods/${encodeURIComponent(month)}/reopen`, {
+				method: 'POST',
+				credentials: 'include',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ reason: reason.trim() }),
+			});
+			const data = await response.json().catch(() => ({}));
+			if (!response.ok) throw new Error(data.message || 'Could not reopen the period');
+			await loadClosedAccountingPeriods();
+			showToast(`${month} reopened successfully.`, 'success');
+		} catch (error) {
+			showToast(error.message || 'Could not reopen the period.', 'error');
+		}
+	});
+	loadClosedAccountingPeriods();
 	const refreshAccountingFromServer = async () => {
 		try {
 			const updated = await loadFromServer('ww_accounting_data_v2');
@@ -9908,6 +10028,8 @@ function initAccountingPage() {
 				{ id: 'type', label: 'Type', type: 'select', options: ['asset', 'liability', 'equity', 'revenue', 'expense'], required: true },
 				{ id: 'debit', label: 'Debit (GH₵)', type: 'number', min: '0', step: '0.01' },
 				{ id: 'credit', label: 'Credit (GH₵)', type: 'number', min: '0', step: '0.01' },
+				{ id: 'counterAccount', label: 'Counter Account', type: 'text', required: true, placeholder: 'e.g. Cash, Sales, Bank', datalistKey: 'ledgerAccounts' },
+				{ id: 'counterType', label: 'Counter Account Type', type: 'select', options: ['asset', 'liability', 'equity', 'revenue', 'expense'], required: true },
 			],
 		},
 		cashbook: {
@@ -10017,11 +10139,14 @@ function initAccountingPage() {
 		}
 	}
 
-	let currentSalaryMonth = null;
+	let currentSalaryYear = String(new Date().getFullYear());
+	let currentSalaryMonth = '__all__';
 	let currentSalaryEmployee = '__all_workers__';
 	let currentExpensePeriod = null;
 	let currentLedgerMonth = null;
-	const ACCOUNTING_EXPENSE_PERIOD_MIN_MONTH = '2026-03';
+	let currentLedgerViewYear = String(new Date().getFullYear());
+	let currentLedgerViewMonth = '__all__';
+	const ACCOUNTING_FIRST_MONTH = '2026-03';
 	const getLedgerMonthFromValue = (value) => {
 		const raw = String(value || '').trim();
 		if (/^\d{4}-\d{2}$/.test(raw)) return raw;
@@ -10030,7 +10155,7 @@ function initAccountingPage() {
 	};
 	const syncCurrentLedgerMonthFromValue = (value) => {
 		const month = getLedgerMonthFromValue(value);
-		if (!month) return false;
+		if (!month || month < ACCOUNTING_FIRST_MONTH) return false;
 		currentLedgerMonth = month;
 		const entryMonthSelect = document.getElementById('acc-entry-month-select');
 		if (entryMonthSelect && entryMonthSelect.value !== month) {
@@ -10696,22 +10821,59 @@ function initAccountingPage() {
 			if (currentEntity === 'ledger') {
 				const desc = getValue('desc');
 				const account = getValue('account');
-				if (!desc || !account) return;
+				const counterAccount = getValue('counterAccount');
+				const accountType = getValue('type') || 'asset';
+				const counterType = getValue('counterType') || 'asset';
+				if (!desc || !account || !counterAccount) return;
 				const ledgerDate = getValue('date') || todayStr;
 				if (!validateAccountingEntryMonth('date', ledgerDate, 'Ledger date', { lockedMonth: currentLedgerMonth || resolveAccountingLockedMonth() })) return;
-				const data = {
-					date: ledgerDate,
-					desc,
-					account,
-					type: getValue('type') || 'asset',
-					debit: getNum('debit'),
-					credit: getNum('credit'),
-				};
+				const debit = getNum('debit');
+				const credit = getNum('credit');
+				if ((debit > 0 && credit > 0) || (debit === 0 && credit === 0)) {
+					setAccountingModalSummary('Enter a debit or a credit, but not both and not neither.');
+					showToast('A balanced journal needs one debit and one credit.', 'error');
+					return;
+				}
+				if (editingAccIdx >= 0) {
+					setAccountingModalSummary('Posted ledger entries cannot be edited. Use Reverse.');
+					showToast('Posted ledger entries cannot be edited. Use Reverse.', 'error');
+					return;
+				}
+				const journalId = (window.crypto && typeof window.crypto.randomUUID === 'function')
+					? `JRN-${window.crypto.randomUUID()}`
+					: `JRN-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+				const amount = debit > 0 ? debit : credit;
+				const now = new Date().toISOString();
+				const data = [
+					{
+						date: ledgerDate,
+						desc,
+						account,
+						type: accountType,
+						debit,
+						credit,
+						journalId,
+						lineId: `${journalId}-1`,
+						status: 'posted',
+						postedAt: now,
+					},
+					{
+						date: ledgerDate,
+						desc: `${desc} — counter entry`,
+						account: counterAccount,
+						type: counterType,
+						debit: credit > 0 ? amount : 0,
+						credit: debit > 0 ? amount : 0,
+						journalId,
+						lineId: `${journalId}-2`,
+						status: 'posted',
+						postedAt: now,
+					},
+				];
 				if (editingAccIdx >= 0 && accountingData.ledger[editingAccIdx]) {
-					Object.assign(accountingData.ledger[editingAccIdx], data);
 					pendingAccountingActivity = { action: 'updated', entity: 'Ledger entry', summary: 'Ledger entry updated', details: 'Ledger entry saved in accounting' };
 				} else {
-					accountingData.ledger.push(data);
+					accountingData.ledger.push(...data);
 					pendingAccountingActivity = { action: 'added', entity: 'Ledger entry', summary: 'Ledger entry added', details: 'Ledger entry saved in accounting' };
 				}
 			}
@@ -10868,6 +11030,7 @@ function initAccountingPage() {
 		if (weekPickBtn) {
 			event.stopPropagation();
 			currentSalaryMonth = weekPickBtn.getAttribute('data-month') || currentSalaryMonth;
+			currentSalaryYear = currentSalaryMonth.slice(0, 4);
 			currentSalaryEmployee = '__all_workers__';
 			renderAccountingPage();
 			return;
@@ -10876,6 +11039,7 @@ function initAccountingPage() {
 		if (salaryNameLink) {
 			event.stopPropagation();
 			currentSalaryMonth = salaryNameLink.getAttribute('data-salary-month') || currentSalaryMonth;
+			currentSalaryYear = currentSalaryMonth.slice(0, 4);
 			currentSalaryEmployee = salaryNameLink.getAttribute('data-salary-employee') || '__all_workers__';
 			printCurrentSalarySelection();
 			return;
@@ -10913,9 +11077,69 @@ function initAccountingPage() {
 			}
 			return;
 		}
+		const reverseBtn = event.target.closest('.acc-reverse-btn');
+		if (reverseBtn) {
+			event.stopPropagation();
+			const idx = Number(reverseBtn.getAttribute('data-reverse-idx'));
+			const row = accountingData.ledger[idx];
+			if (!row) return;
+			if (row.status === 'reversed' || row.reversalOf) {
+				showToast('Reversal entries cannot be reversed again.', 'error');
+				return;
+			}
+			const reason = window.prompt('Enter a mandatory reason for reversing this posted ledger entry:');
+			if (!reason || !reason.trim()) {
+				showToast('A reversal reason is required.', 'error');
+				return;
+			}
+			const journalId = (window.crypto && typeof window.crypto.randomUUID === 'function')
+				? `REV-${window.crypto.randomUUID()}`
+				: `REV-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+			const makeLegacyKey = (legacyRow) => {
+				const stable = JSON.stringify({
+					date: String(legacyRow.date || ''),
+					desc: String(legacyRow.desc || ''),
+					account: String(legacyRow.account || ''),
+					type: String(legacyRow.type || ''),
+					debit: Number(legacyRow.debit) || 0,
+					credit: Number(legacyRow.credit) || 0,
+				});
+				return `LEGACY:${stable.replace(/[^a-zA-Z0-9]/g, '').slice(0, 80)}`;
+			};
+			const originals = row.journalId
+				? accountingData.ledger.filter((entry) => entry.journalId === row.journalId)
+				: [row];
+			const reversalOf = row.journalId || makeLegacyKey(row);
+			const now = new Date().toISOString();
+			const reversals = originals.map((original, lineIndex) => ({
+				date: String(original.date || '').slice(0, 10) || todayStr,
+				desc: `Reversal: ${String(original.desc || 'Ledger entry')}`,
+				account: original.account,
+				type: original.type,
+				debit: Number(original.credit) || 0,
+				credit: Number(original.debit) || 0,
+				journalId,
+				lineId: `${journalId}-${lineIndex + 1}`,
+				status: 'reversed',
+				reversalOf,
+				reversalReason: reason.trim(),
+				reversalJournalId: journalId,
+				postedAt: now,
+			}));
+			accountingData.ledger.push(...reversals);
+			appendAccountingBusinessActivity('deleted', 'Ledger entry', 'Posted ledger entry reversed', `Ledger reversal recorded. Reason: ${reason.trim()}`);
+			saveAccountingDataToStorage();
+			renderAccountingPage();
+			showToast('Balanced reversal posted. Original entry was preserved.', 'success');
+			return;
+		}
 		const editBtn = event.target.closest('.acc-edit-btn');
 		if (editBtn) {
 			event.stopPropagation();
+			if (editBtn.getAttribute('data-edit-entity') === 'ledger') {
+				showToast('Posted ledger entries cannot be edited. Use Reverse.', 'error');
+				return;
+			}
 			openModal(editBtn.getAttribute('data-edit-entity'), Number(editBtn.getAttribute('data-edit-idx')));
 			return;
 		}
@@ -10927,11 +11151,8 @@ function initAccountingPage() {
 			if (!window.confirm('Delete this ' + entity + ' entry? This cannot be undone.')) return;
 			let toastMsg = '';
 			if (entity === 'ledger') {
-				const removed = accountingData.ledger[idx];
-				if (removed) moveAppDataDeleteToTrash('accounting', removed, { kind: 'appDataArray', key: 'ww_accounting_data_v2', arrayPath: 'ledger' });
-				accountingData.ledger.splice(idx, 1);
-				appendAccountingBusinessActivity('deleted', 'Ledger entry', 'Ledger entry deleted', 'Ledger entry removed from accounting');
-				toastMsg = 'Ledger entry deleted.';
+				showToast('Posted ledger entries cannot be deleted. Use Reverse.', 'error');
+				return;
 			}
 			else if (entity === 'cashbook') {
 				const removed = accountingData.cashbook[idx];
@@ -11018,6 +11239,142 @@ function initAccountingPage() {
 		document.addEventListener('ww-fx-updated', () => { try { renderCurrencyGrid(); } catch (_e) { /* page not ready */ } });
 	}
 
+	const renderAccountingReconciliation = () => {
+		const accountSelect = document.getElementById('acc-recon-account');
+		const ledgerSelect = document.getElementById('acc-recon-ledger-account');
+		const periodInput = document.getElementById('acc-recon-period');
+		const bookBalanceLabel = document.getElementById('acc-recon-book-balance');
+		const historyBody = document.getElementById('acc-recon-history');
+		const message = document.getElementById('acc-recon-message');
+		if (!accountSelect || !ledgerSelect || !periodInput || !historyBody) return;
+
+		const selectedCompanyAccount = accountSelect.value;
+		const selectedLedgerAccount = ledgerSelect.value;
+		const currentMonth = getTodayDateStr().slice(0, 7);
+		periodInput.max = currentMonth;
+		if (!periodInput.value || periodInput.value > currentMonth) periodInput.value = currentMonth;
+		const activeCompanyAccounts = reconciliationCompanyAccounts.filter((row) => String(row.status || '').toLowerCase() === 'active');
+		accountSelect.innerHTML = `<option value="">${activeCompanyAccounts.length ? 'Select a company account' : 'No active account — add one in User Management'}</option>` + activeCompanyAccounts
+			.map((row) => `<option value="${escapeHtml(row.id)}">${escapeHtml(`${row.accountName} — ${row.type.toUpperCase()} / ${row.provider}`)}</option>`)
+			.join('');
+		if (activeCompanyAccounts.some((row) => row.id === selectedCompanyAccount)) {
+			accountSelect.value = selectedCompanyAccount;
+		}
+
+		const ledgerAccounts = [...new Set(accountingData.ledger
+			.filter((row) => row && String(row.type || '').toLowerCase() === 'asset' && String(row.account || '').trim())
+			.map((row) => String(row.account).trim()))].sort((a, b) => a.localeCompare(b));
+		ledgerSelect.innerHTML = '<option value="">Select an Asset account</option>' + ledgerAccounts
+			.map((name) => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`)
+			.join('');
+		if (ledgerAccounts.includes(selectedLedgerAccount)) ledgerSelect.value = selectedLedgerAccount;
+
+		const period = periodInput.value;
+		const ledgerAccount = ledgerSelect.value;
+		let bookBalance = null;
+		if (period && ledgerAccount && window.WWAccountingReports) {
+			const [year, month] = period.split('-').map(Number);
+			const lastDay = new Date(year, month, 0).getDate();
+			const endDate = `${period}-${String(lastDay).padStart(2, '0')}`;
+			const trial = window.WWAccountingReports.buildTrialBalance(accountingData.ledger, endDate);
+			const row = trial.rows.find((entry) => entry.account.toLowerCase() === ledgerAccount.toLowerCase());
+			bookBalance = row ? row.debitBalance - row.creditBalance : 0;
+		}
+		if (bookBalanceLabel) {
+			bookBalanceLabel.textContent = bookBalance === null
+				? 'Select a ledger Asset account to see its closing book balance.'
+				: `General Ledger closing balance at ${period}: ${formatCurrency(bookBalance)}`;
+		}
+		if (message && reconciliationLoadError) message.textContent = reconciliationLoadError;
+
+		const records = reconciliationHistory.slice().sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+		historyBody.innerHTML = records.length ? records.map((row) => {
+			const statusClass = row.status === 'matched' ? 'badge-green' : 'badge-red';
+			const createdAt = row.createdAt ? new Date(row.createdAt).toLocaleString() : '—';
+			return `<tr>
+				<td>${escapeHtml(row.period || '')}</td>
+				<td>${escapeHtml(`${String(row.accountType || '').toUpperCase()} / ${row.provider || ''}`)}</td>
+				<td>${escapeHtml(row.accountName || '')}</td>
+				<td>${escapeHtml(row.ledgerAccount || '')}</td>
+				<td>${formatCurrency(row.statementBalance)}</td>
+				<td>${formatCurrency(row.bookBalance)}</td>
+				<td>${formatCurrency(row.difference)}</td>
+				<td><span class="badge ${statusClass}">${escapeHtml(row.status || 'unknown')}</span></td>
+				<td>${escapeHtml(row.createdBy || '—')}<br>${escapeHtml(createdAt)}</td>
+				<td>${escapeHtml(row.notes || '—')}</td>
+			</tr>`;
+		}).join('') : `<tr><td colspan="10" style="color:#64748b;text-align:center;padding:20px">${reconciliationLoadError ? 'Saved reconciliations could not be loaded.' : (reconciliationDataLoaded ? 'No reconciliations saved yet.' : 'Loading saved reconciliations…')}</td></tr>`;
+	};
+
+	const loadAccountingReconciliation = async () => {
+		try {
+			const base = typeof API_BASE === 'string' ? API_BASE : '';
+			const [accountsResponse, reconciliationsResponse] = await Promise.all([
+				fetch(base + '/api/company-payment-accounts', { credentials: 'include', cache: 'no-store' }),
+				fetch(base + '/api/accounting/reconciliations', { credentials: 'include', cache: 'no-store' }),
+			]);
+			const accountsData = await accountsResponse.json().catch(() => ({}));
+			const reconciliationsData = await reconciliationsResponse.json().catch(() => ({}));
+			if (!accountsResponse.ok) throw new Error(accountsData.message || 'Could not load company payment accounts.');
+			if (!reconciliationsResponse.ok) throw new Error(reconciliationsData.message || 'Could not load reconciliation history.');
+			reconciliationCompanyAccounts = Array.isArray(accountsData.accounts) ? accountsData.accounts : [];
+			reconciliationHistory = Array.isArray(reconciliationsData.reconciliations) ? reconciliationsData.reconciliations : [];
+			reconciliationLoadError = '';
+		} catch (error) {
+			reconciliationLoadError = error.message || 'Could not load reconciliation data.';
+		} finally {
+			reconciliationDataLoaded = true;
+		}
+		renderAccountingReconciliation();
+	};
+
+	['acc-recon-account', 'acc-recon-ledger-account', 'acc-recon-period'].forEach((id) => {
+		const input = document.getElementById(id);
+		if (input && !input.dataset.reconciliationBound) {
+			input.dataset.reconciliationBound = '1';
+			input.addEventListener('change', renderAccountingReconciliation);
+		}
+	});
+	const reconciliationSaveButton = document.getElementById('acc-recon-save');
+	if (reconciliationSaveButton && !reconciliationSaveButton.dataset.bound) {
+		reconciliationSaveButton.dataset.bound = '1';
+		reconciliationSaveButton.addEventListener('click', async () => {
+			const message = document.getElementById('acc-recon-message');
+			const statementBalanceInput = document.getElementById('acc-recon-statement-balance');
+			const noteInput = document.getElementById('acc-recon-note');
+			const payload = {
+				companyAccountId: document.getElementById('acc-recon-account').value,
+				ledgerAccount: document.getElementById('acc-recon-ledger-account').value,
+				period: document.getElementById('acc-recon-period').value,
+				statementBalance: statementBalanceInput.value,
+				notes: noteInput.value,
+			};
+			reconciliationSaveButton.disabled = true;
+			if (message) message.textContent = 'Saving reconciliation…';
+			try {
+				const response = await fetch((typeof API_BASE === 'string' ? API_BASE : '') + '/api/accounting/reconciliations', {
+					method: 'POST',
+					credentials: 'include',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify(payload),
+				});
+				const data = await response.json().catch(() => ({}));
+				if (!response.ok) throw new Error(data.message || 'Could not save this reconciliation.');
+				reconciliationHistory.push(data.reconciliation);
+				statementBalanceInput.value = '';
+				noteInput.value = '';
+				reconciliationLoadError = '';
+				if (message) message.textContent = `Saved. Status: ${data.reconciliation.status}; difference ${formatCurrency(data.reconciliation.difference)}.`;
+				renderAccountingReconciliation();
+			} catch (error) {
+				if (message) message.textContent = error.message || 'Could not save this reconciliation.';
+				showToast(error.message || 'Could not save this reconciliation.', 'error');
+			} finally {
+				reconciliationSaveButton.disabled = false;
+			}
+		});
+	}
+
 	function renderAccountingPage() {
 		const ledger = accountingData.ledger;
 		const cashbook = accountingData.cashbook;
@@ -11027,6 +11384,7 @@ function initAccountingPage() {
 		const cashbookDraft = getModalDraft('cashbook');
 		const salaryDraft = getModalDraft('salary');
 		const assetDraft = getModalDraft('asset-item');
+		renderAccountingReconciliation();
 
 		/* Build account summary: merge manual accounts + auto-computed from ledger */
 		const TYPE_TO_CATEGORY = { asset: 'Assets', liability: 'Liabilities', equity: 'Equity', revenue: 'Revenue', expense: 'Expenses' };
@@ -11063,40 +11421,97 @@ function initAccountingPage() {
 			return { category: c, accounts: grouped[c], total };
 		});
 
-		const ledgerEntryMonths = [...new Set([
-			...ledger.map((entry) => String(entry.date || '').slice(0, 7)).filter((month) => /^\d{4}-\d{2}$/.test(month)),
-			...cashbook.map((entry) => String(entry.date || '').slice(0, 7)).filter((month) => /^\d{4}-\d{2}$/.test(month)),
-			...accountingData.assets.map((entry) => String(entry.date || '').slice(0, 7)).filter((month) => /^\d{4}-\d{2}$/.test(month)),
-		])].sort();
 		const todayMonth = getTodayDateStr().slice(0, 7);
-		const monthOptions = (() => {
-			const [anchorYear, anchorMonth] = String(todayMonth || '2026-01').split('-').map(Number);
-			const options = [];
-			for (let offset = -12; offset <= 12; offset += 1) {
-				const date = new Date(anchorYear, anchorMonth - 1 + offset, 1);
-				options.push(`${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}`);
+		const currentYear = todayMonth.slice(0, 4);
+		const ledgerViewYearSelect = document.getElementById('ledger-view-year-select');
+		const ledgerViewMonthSelect = document.getElementById('ledger-view-month-select');
+		const ledgerEntryMonthKeys = [...new Set(
+			ledger.map((entry) => String(entry.date || '').slice(0, 7))
+				.filter((month) => /^\d{4}-\d{2}$/.test(month) && month <= todayMonth)
+		)];
+		const ledgerViewYears = [...new Set([
+			currentYear,
+			String(Number(currentYear) - 1),
+			...ledgerEntryMonthKeys.map((month) => month.slice(0, 4)),
+		])].sort((a, b) => Number(b) - Number(a));
+		if (currentLedgerViewYear !== '__all__' && !ledgerViewYears.includes(currentLedgerViewYear)) {
+			currentLedgerViewYear = '__all__';
+		}
+		if (ledgerViewYearSelect) {
+			ledgerViewYearSelect.innerHTML = '<option value="__all__">All years</option>'
+				+ ledgerViewYears.map((year) => `<option value="${year}">${year}</option>`).join('');
+			ledgerViewYearSelect.value = currentLedgerViewYear;
+			if (!ledgerViewYearSelect.dataset.bound) {
+				ledgerViewYearSelect.dataset.bound = '1';
+				ledgerViewYearSelect.addEventListener('change', () => {
+					currentLedgerViewYear = ledgerViewYearSelect.value || '__all__';
+					currentLedgerViewMonth = '__all__';
+					renderAccountingPage();
+				});
 			}
-			return [...new Set([...options, ...ledgerEntryMonths, todayMonth, currentLedgerMonth].filter(Boolean))].sort();
-		})();
-		if (!currentLedgerMonth || !/^\d{4}-\d{2}$/.test(currentLedgerMonth)) {
+		}
+		const ledgerViewMonthKeys = currentLedgerViewYear === '__all__'
+			? [...new Set([...ledgerEntryMonthKeys, todayMonth])].sort().reverse()
+			: Array.from(
+				{ length: currentLedgerViewYear === currentYear ? Number(todayMonth.slice(5, 7)) : 12 },
+				(_value, index) => `${currentLedgerViewYear}-${String(index + 1).padStart(2, '0')}`
+			).reverse();
+		if (currentLedgerViewMonth !== '__all__' && !ledgerViewMonthKeys.includes(currentLedgerViewMonth)) {
+			currentLedgerViewMonth = '__all__';
+		}
+		if (ledgerViewMonthSelect) {
+			ledgerViewMonthSelect.innerHTML = '<option value="__all__">All months</option>'
+				+ ledgerViewMonthKeys.map((month) => `<option value="${month}">${monthLabel(month)}</option>`).join('');
+			ledgerViewMonthSelect.value = currentLedgerViewMonth;
+			if (!ledgerViewMonthSelect.dataset.bound) {
+				ledgerViewMonthSelect.dataset.bound = '1';
+				ledgerViewMonthSelect.addEventListener('change', () => {
+					currentLedgerViewMonth = ledgerViewMonthSelect.value || '__all__';
+					renderAccountingPage();
+				});
+			}
+		}
+		const ledgerRowsForView = ledger
+			.map((row, idx) => ({ ...row, _idx: idx }))
+			.filter((row) => {
+				const period = String(row.date || '').slice(0, 7);
+				if (currentLedgerViewYear !== '__all__' && period.slice(0, 4) !== currentLedgerViewYear) return false;
+				if (currentLedgerViewMonth !== '__all__' && period !== currentLedgerViewMonth) return false;
+				return true;
+			});
+		if (!currentLedgerMonth
+			|| !/^\d{4}-\d{2}$/.test(currentLedgerMonth)
+			|| currentLedgerMonth < ACCOUNTING_FIRST_MONTH
+			|| currentLedgerMonth > todayMonth) {
 			currentLedgerMonth = todayMonth;
+		}
+		const earliestWorkingMonth = ACCOUNTING_FIRST_MONTH;
+		const workingMonthOptions = [];
+		let [workingYear, workingMonthNumber] = todayMonth.split('-').map(Number);
+		while (`${workingYear}-${String(workingMonthNumber).padStart(2, '0')}` >= earliestWorkingMonth) {
+			workingMonthOptions.push(`${workingYear}-${String(workingMonthNumber).padStart(2, '0')}`);
+			workingMonthNumber -= 1;
+			if (workingMonthNumber === 0) {
+				workingYear -= 1;
+				workingMonthNumber = 12;
+			}
 		}
 		const expensePeriods = [...new Set(
 			ledger
 				.filter((entry) => String(entry.type || '').toLowerCase() === 'expense' && /^\d{4}-\d{2}-\d{2}$/.test(String(entry.date || '')))
 				.map((entry) => String(entry.date).slice(0, 7))
-				.filter((period) => period >= ACCOUNTING_EXPENSE_PERIOD_MIN_MONTH)
-		)].sort();
-		if (!currentExpensePeriod) currentExpensePeriod = expensePeriods[expensePeriods.length - 1] || '__all__';
+				.filter((period) => period >= ACCOUNTING_FIRST_MONTH)
+		)].sort().reverse();
+		if (!currentExpensePeriod) currentExpensePeriod = expensePeriods[0] || '__all__';
 		if (currentExpensePeriod !== '__all__' && !expensePeriods.includes(currentExpensePeriod)) {
-			currentExpensePeriod = expensePeriods[expensePeriods.length - 1] || '__all__';
+			currentExpensePeriod = expensePeriods[0] || '__all__';
 		}
 
 		const filteredExpenseEntries = ledger.filter((entry) => {
 			if (String(entry.type || '').toLowerCase() !== 'expense') return false;
 			const date = String(entry.date || '').trim();
 			if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return false;
-			if (date.slice(0, 7) < ACCOUNTING_EXPENSE_PERIOD_MIN_MONTH) return false;
+			if (date.slice(0, 7) < ACCOUNTING_FIRST_MONTH) return false;
 			if (currentExpensePeriod === '__all__') return true;
 			return date.slice(0, 7) === currentExpensePeriod;
 		});
@@ -11172,20 +11587,25 @@ function initAccountingPage() {
 		/* General Ledger — grouped by month, then day, with subtotals */
 		const ledgerBody = document.getElementById('ledger-tbody');
 		if (ledgerBody) {
-			const ledgerDraftRow = ledgerDraft ? `<tr class="draft-row"><td>${escapeHtml(ledgerDraft.date || '')}</td><td>${escapeHtml(ledgerDraft.desc || 'Unsaved ledger entry')}</td><td>${escapeHtml(ledgerDraft.account || '')}</td><td><span class="badge badge-orange">Draft</span></td><td>${escapeHtml(ledgerDraft.debit || '')}</td><td>${escapeHtml(ledgerDraft.credit || '')}</td><td><div class="row-actions"><button class="btn-edit acc-resume-draft-btn" data-draft-entity="ledger" title="Continue Draft"><i class="fa-solid fa-pen"></i></button><button class="btn-delete acc-clear-draft-btn" data-draft-entity="ledger" title="Discard Draft"><i class="fa-solid fa-trash"></i></button></div></td></tr>` : '';
-			if (ledger.length === 0) {
-				ledgerBody.innerHTML = ledgerDraftRow || '<tr><td colspan="7" style="text-align:center;color:#94a3b8;">No entries yet. Click "Add Entry" to start.</td></tr>';
+			const ledgerDraftMonth = String(ledgerDraft && ledgerDraft.date || '').slice(0, 7);
+			const draftMatchesYear = currentLedgerViewYear === '__all__' || ledgerDraftMonth.slice(0, 4) === currentLedgerViewYear;
+			const draftMatchesMonth = currentLedgerViewMonth === '__all__' || ledgerDraftMonth === currentLedgerViewMonth;
+			const ledgerDraftRow = ledgerDraft && draftMatchesYear && draftMatchesMonth
+				? `<tr class="draft-row"><td>${escapeHtml(ledgerDraft.date || '')}</td><td>${escapeHtml(ledgerDraft.desc || 'Unsaved ledger entry')}</td><td>${escapeHtml(ledgerDraft.account || '')}</td><td><span class="badge badge-orange">Draft</span></td><td>${escapeHtml(ledgerDraft.debit || '')}</td><td>${escapeHtml(ledgerDraft.credit || '')}</td><td><div class="row-actions"><button class="btn-edit acc-resume-draft-btn" data-draft-entity="ledger" title="Continue Draft"><i class="fa-solid fa-pen"></i></button><button class="btn-delete acc-clear-draft-btn" data-draft-entity="ledger" title="Discard Draft"><i class="fa-solid fa-trash"></i></button></div></td></tr>`
+				: '';
+			if (ledgerRowsForView.length === 0) {
+				ledgerBody.innerHTML = ledgerDraftRow || '<tr><td colspan="7" style="text-align:center;color:#94a3b8;">No ledger entries for this selection.</td></tr>';
 			} else {
 				const byMonth = {};
-				ledger.forEach((row, idx) => {
+				ledgerRowsForView.forEach((row) => {
 					const monthKey = String(row.date || '').slice(0, 7) || 'Unknown';
 					const dateKey = row.date || 'Unknown';
 					if (!byMonth[monthKey]) byMonth[monthKey] = {};
 					if (!byMonth[monthKey][dateKey]) byMonth[monthKey][dateKey] = [];
-					byMonth[monthKey][dateKey].push({ ...row, _idx: idx });
+					byMonth[monthKey][dateKey].push(row);
 				});
-				const sortedMonths = Object.keys(byMonth).sort();
-				const newestMonth = sortedMonths[sortedMonths.length - 1] || null;
+				const sortedMonths = Object.keys(byMonth).sort().reverse();
+				const newestMonth = sortedMonths[0] || null;
 				collapsedLedgerMonths = new Set([...collapsedLedgerMonths].filter((monthKey) => byMonth[monthKey]));
 				if (newestMonth && sortedMonths.length > 1 && !collapsedLedgerMonths.size) {
 					sortedMonths.slice(0, -1).forEach((monthKey) => collapsedLedgerMonths.add(monthKey));
@@ -11208,7 +11628,8 @@ function initAccountingPage() {
 							const badgeClass = row.type === 'asset' ? 'badge-blue' : row.type === 'liability' ? 'badge-red' : row.type === 'revenue' ? 'badge-green' : row.type === 'expense' ? 'badge-orange' : 'badge-purple';
 							dayDebit += row.debit || 0;
 							dayCredit += row.credit || 0;
-							html += `<tr class="accounting-month-row${isCollapsed ? ' is-hidden' : ''}" data-ledger-month-row="${escapeHtml(monthKey)}"><td>${escapeHtml(row.date || '')}</td><td>${escapeHtml(row.desc || '')}</td><td>${escapeHtml(row.account || '')}</td><td><span class="badge ${badgeClass}">${escapeHtml(row.type || '')}</span></td><td>${row.debit ? formatCurrency(row.debit) : '-'}</td><td>${row.credit ? formatCurrency(row.credit) : '-'}</td><td><div class="row-actions"><button class="btn-edit acc-edit-btn" data-edit-entity="ledger" data-edit-idx="${row._idx}"><i class="fa-solid fa-pen-to-square"></i></button><button class="btn-delete acc-delete-btn" data-delete-entity="ledger" data-delete-idx="${row._idx}"><i class="fa-solid fa-trash"></i></button></div></td></tr>`;
+							const reversed = row.status === 'reversed' || !!row.reversalOf;
+							html += `<tr class="accounting-month-row${isCollapsed ? ' is-hidden' : ''}" data-ledger-month-row="${escapeHtml(monthKey)}"><td>${escapeHtml(row.date || '')}</td><td>${escapeHtml(row.desc || '')}</td><td>${escapeHtml(row.account || '')}</td><td><span class="badge ${badgeClass}">${escapeHtml(row.type || '')}</span></td><td>${row.debit ? formatCurrency(row.debit) : '-'}</td><td>${row.credit ? formatCurrency(row.credit) : '-'}</td><td><div class="row-actions">${reversed ? '<span class="badge badge-orange">Reversal</span>' : `<button class="btn-delete acc-reverse-btn" data-reverse-entity="ledger" data-reverse-idx="${row._idx}" title="Reverse posted journal"><i class="fa-solid fa-rotate-left"></i> Reverse</button>`}</div></td></tr>`;
 						}
 						html += `<tr class="ledger-subtotal accounting-month-row${isCollapsed ? ' is-hidden' : ''}" data-ledger-month-row="${escapeHtml(monthKey)}"><td colspan="4" style="text-align:right;font-weight:700;background:#f8fafc;color:#475569;padding:8px 14px;">Subtotal — ${escapeHtml(dateLabel)}</td><td style="font-weight:700;background:#f8fafc;color:#1e40af;">${formatCurrency(dayDebit)}</td><td style="font-weight:700;background:#f8fafc;color:#1e40af;">${formatCurrency(dayCredit)}</td><td style="background:#f8fafc;"></td></tr>`;
 						monthDebit += dayDebit;
@@ -11322,18 +11743,25 @@ function initAccountingPage() {
 
 		const entryMonthSelect = document.getElementById('acc-entry-month-select');
 		if (entryMonthSelect) {
+			entryMonthSelect.innerHTML = workingMonthOptions
+				.map((month) => `<option value="${month}">${monthLabel(month)}</option>`)
+				.join('');
 			entryMonthSelect.value = currentLedgerMonth || todayMonth;
 			if (!entryMonthSelect.dataset.bound) {
 				entryMonthSelect.dataset.bound = '1';
 				const applyEntryMonth = () => {
 					const chosenMonth = getLedgerMonthFromValue(entryMonthSelect.value);
+					if (chosenMonth && chosenMonth > getTodayDateStr().slice(0, 7)) {
+						entryMonthSelect.value = currentLedgerMonth || todayMonth;
+						showToast('Future accounting periods cannot be selected. The month is added automatically when it begins.', 'warning', 'fa-triangle-exclamation', 7000);
+						return;
+					}
 					if (chosenMonth) {
 						currentLedgerMonth = chosenMonth;
 						renderAccountingPage();
 					}
 				};
 				entryMonthSelect.addEventListener('change', applyEntryMonth);
-				entryMonthSelect.addEventListener('input', applyEntryMonth);
 			}
 		}
 		const expensePeriodSelect = document.getElementById('acc-expense-period-select');
@@ -11485,19 +11913,44 @@ function initAccountingPage() {
 		/* Salaries — filtered by selected week */
 		const salaries = accountingData.salaries;
 		const salariesBody = document.getElementById('salaries-tbody');
+		const salaryYearSelect = document.getElementById('salary-year-select');
 		const weekSelect = document.getElementById('salary-week-select');
 		const weekRange = document.getElementById('salary-week-range');
 		const printEmployeeSelect = document.getElementById('salary-print-employee-select');
 
-		// Build unique groups: weeks for old entries, months for new entries
-		const allMonths = [...new Set(salaries.map(s => getSalaryGroup(s)).filter(Boolean))].sort();
-		if (!currentSalaryMonth && allMonths.length > 0) currentSalaryMonth = allMonths[allMonths.length - 1];
+		const salaryYears = [...new Set([
+			String(new Date().getFullYear()),
+			String(new Date().getFullYear() - 1),
+			...salaries.map((salary) => String(getSalaryGroup(salary) || '').slice(0, 4)).filter((year) => /^\d{4}$/.test(year)),
+		])].sort((a, b) => Number(b) - Number(a));
+		if (currentSalaryYear !== '__all__' && !salaryYears.includes(currentSalaryYear)) {
+			currentSalaryYear = String(new Date().getFullYear());
+		}
+		if (salaryYearSelect) {
+			salaryYearSelect.innerHTML = '<option value="__all__">All years</option>'
+				+ salaryYears.map((year) => `<option value="${year}">${year}</option>`).join('');
+			salaryYearSelect.value = currentSalaryYear;
+			if (!salaryYearSelect.dataset.bound) {
+				salaryYearSelect.dataset.bound = '1';
+				salaryYearSelect.addEventListener('change', () => {
+					currentSalaryYear = salaryYearSelect.value || String(new Date().getFullYear());
+					currentSalaryMonth = '__all__';
+					currentSalaryEmployee = '__all_workers__';
+					renderAccountingPage();
+				});
+			}
+		}
+
+		const yearFilteredSalaries = salaries
+			.map((salary, idx) => ({ ...salary, _idx: idx }))
+			.filter((salary) => currentSalaryYear === '__all__' || String(getSalaryGroup(salary) || '').slice(0, 4) === currentSalaryYear);
+		const allMonths = [...new Set(yearFilteredSalaries.map((salary) => getSalaryGroup(salary)).filter(Boolean))].sort().reverse();
+		if (currentSalaryMonth !== '__all__' && !allMonths.includes(currentSalaryMonth)) currentSalaryMonth = '__all__';
 
 		if (weekSelect) {
-			weekSelect.innerHTML = allMonths.length === 0
-				? '<option value="">No records</option>'
-				: '<option value="__all__" ' + (currentSalaryMonth === '__all__' ? 'selected' : '') + '>All</option>'
-					+ allMonths.map(m => `<option value="${m}" ${m === currentSalaryMonth ? 'selected' : ''}>${groupLabel(m)}</option>`).join('');
+			weekSelect.innerHTML = '<option value="__all__">All months</option>'
+				+ allMonths.map((month) => `<option value="${month}" ${month === currentSalaryMonth ? 'selected' : ''}>${groupLabel(month)}</option>`).join('');
+			weekSelect.value = currentSalaryMonth;
 			if (!weekSelect.dataset.bound) {
 				weekSelect.dataset.bound = '1';
 				weekSelect.addEventListener('change', () => {
@@ -11510,15 +11963,17 @@ function initAccountingPage() {
 		if (weekRange && currentSalaryMonth && currentSalaryMonth !== '__all__') {
 			weekRange.textContent = groupLabel(currentSalaryMonth);
 		} else if (weekRange && currentSalaryMonth === '__all__') {
-			weekRange.textContent = 'Showing all. Select one to view entries.';
+			weekRange.textContent = currentSalaryYear === '__all__'
+				? 'Showing all years.'
+				: `Showing salary records for ${currentSalaryYear}.`;
 		} else if (weekRange) {
 			weekRange.textContent = '';
 		}
 
-		// Filter salaries by selected group
+		// Filter salaries by selected year and month group
 		const filtered = currentSalaryMonth === '__all__'
-			? salaries.map((s, idx) => ({ ...s, _idx: idx }))
-			: salaries.map((s, idx) => ({ ...s, _idx: idx })).filter(s => getSalaryGroup(s) === currentSalaryMonth);
+			? yearFilteredSalaries
+			: yearFilteredSalaries.filter((salary) => getSalaryGroup(salary) === currentSalaryMonth);
 
 		if (printEmployeeSelect) {
 			if (currentSalaryMonth === '__all__') {
@@ -11546,13 +12001,23 @@ function initAccountingPage() {
 		}
 
 		if (salariesBody) {
-			const salaryDraftRow = salaryDraft ? `<tr class="draft-row"><td>${escapeHtml(salaryDraft.date || '')}</td><td style="font-weight:600;">${escapeHtml(salaryDraft.employee || 'Unsaved salary')}</td><td style="color:#64748b;font-size:0.85rem;">${escapeHtml(salaryDraft.month || '')}</td><td>${escapeHtml(salaryDraft.amount || '')}</td><td style="color:#64748b;font-size:0.85rem;">${escapeHtml(salaryDraft.note || '')}</td><td><div class="row-actions"><button class="btn-edit acc-resume-draft-btn" data-draft-entity="salary" title="Continue Draft"><i class="fa-solid fa-pen"></i></button><button class="btn-delete acc-clear-draft-btn" data-draft-entity="salary" title="Discard Draft"><i class="fa-solid fa-trash"></i></button></div></td></tr>` : '';
+			const salaryDraftGroup = salaryDraft ? getSalaryGroup(salaryDraft) : '';
+			const salaryDraftMatchesYear = currentSalaryYear === '__all__'
+				|| String(salaryDraftGroup || '').slice(0, 4) === currentSalaryYear;
+			const salaryDraftMatchesMonth = currentSalaryMonth === '__all__'
+				|| salaryDraftGroup === currentSalaryMonth;
+			const salaryDraftRow = salaryDraft && salaryDraftMatchesYear && salaryDraftMatchesMonth
+				? `<tr class="draft-row"><td>${escapeHtml(salaryDraft.date || '')}</td><td style="font-weight:600;">${escapeHtml(salaryDraft.employee || 'Unsaved salary')}</td><td style="color:#64748b;font-size:0.85rem;">${escapeHtml(salaryDraft.month || '')}</td><td>${escapeHtml(salaryDraft.amount || '')}</td><td style="color:#64748b;font-size:0.85rem;">${escapeHtml(salaryDraft.note || '')}</td><td><div class="row-actions"><button class="btn-edit acc-resume-draft-btn" data-draft-entity="salary" title="Continue Draft"><i class="fa-solid fa-pen"></i></button><button class="btn-delete acc-clear-draft-btn" data-draft-entity="salary" title="Discard Draft"><i class="fa-solid fa-trash"></i></button></div></td></tr>`
+				: '';
 			if (currentSalaryMonth === '__all__') {
 				if (allMonths.length === 0) {
-					salariesBody.innerHTML = salaryDraftRow || '<tr><td colspan="6" style="text-align:center;color:#94a3b8;">No salary records yet.</td></tr>';
+					const emptyMessage = currentSalaryYear === '__all__'
+						? 'No salary records yet.'
+						: `No salary records for ${escapeHtml(currentSalaryYear)}.`;
+					salariesBody.innerHTML = salaryDraftRow || `<tr><td colspan="6" style="text-align:center;color:#94a3b8;">${emptyMessage}</td></tr>`;
 				} else {
 					const monthRows = allMonths.map((mo) => {
-						const monthItems = salaries.filter((s) => getSalaryGroup(s) === mo);
+						const monthItems = yearFilteredSalaries.filter((s) => getSalaryGroup(s) === mo);
 						const monthTotal = monthItems.reduce((sum, s) => sum + (Number(s.amount) || 0), 0);
 						const paidStaff = new Set(monthItems.map((s) => s.employee)).size;
 						const paidDate = monthItems
@@ -11583,10 +12048,12 @@ function initAccountingPage() {
 				const monthPaid = filtered.reduce((s, e) => s + (e.amount || 0), 0);
 				const allPaid = salaries.reduce((s, e) => s + (e.amount || 0), 0);
 				const uniqueStaff = currentSalaryMonth === '__all__'
-					? new Set(salaries.map(s => s.employee)).size
+					? new Set(yearFilteredSalaries.map(s => s.employee)).size
 					: new Set(filtered.map(s => s.employee)).size;
-				const monthCardLabel = currentSalaryMonth === '__all__' ? 'Selected Period' : 'This Period';
-				const monthCardValue = currentSalaryMonth === '__all__' ? 'Choose Period' : formatCurrency(monthPaid);
+				const monthCardLabel = currentSalaryMonth === '__all__' ? 'Selected Year' : 'This Period';
+				const monthCardValue = currentSalaryMonth === '__all__'
+					? (currentSalaryYear === '__all__' ? 'All years' : currentSalaryYear)
+					: formatCurrency(monthPaid);
 				salSummary.innerHTML = `
 					<div style="display:flex;gap:16px;flex-wrap:wrap;">
 						<div class="cashbook-card"><p class="cb-label">${monthCardLabel}</p><p class="cb-val">${monthCardValue}</p></div>
@@ -11627,12 +12094,12 @@ function initAccountingPage() {
 
 		const generatedAt = new Date().toLocaleString('en-GB');
 		const monthText = groupLabel(currentSalaryMonth);
-		const isSlipMonth = currentSalaryMonth >= '2026-05';
+		const isSlipMonth = !!currentSalaryMonth && currentSalaryMonth !== '__all__';
 
 		let printHtml;
 
 		if (isSlipMonth) {
-			// ── Full salary-slip printout (May 2026+) ───────────────────
+			// ── Full salary-slip printout ───────────────────────────────
 			const origin = window.location.origin;
 			const logoUrl = `${origin}/images/New%20Logo.jpeg`;
 			const fmtGHS = (n) => 'GH₵ ' + Number(n).toLocaleString('en-GH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -11799,7 +12266,7 @@ function initAccountingPage() {
 </html>`;
 
 		} else {
-			// ── Simple table printout (pre-May 2026) ────────────────────
+			// ── Simple table printout for an all-month view ─────────────
 			const title = 'White Water Wells - Salary Payments';
 			const printCss = `${window.location.origin}/src/script.css?v=20260504`;
 
@@ -11894,6 +12361,7 @@ function initAccountingPage() {
 
 	renderAccountingPage();
 	taxLoadRecords();
+	loadAccountingReconciliation();
 	refreshAccountingFromServer();
 
 	if (!window.__wwAccountingSyncBound) {
@@ -13916,38 +14384,40 @@ function initReportsPage() {
 	}
 
 	// ── Set up filter controls ──
-	const filterType = document.getElementById('rep-filter-type');
 	const filterMonth = document.getElementById('rep-filter-month');
 	const filterYear = document.getElementById('rep-filter-year');
 
 	if (filterMonth) {
 		const now = new Date();
-		filterMonth.value = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}`;
+		filterMonth.value = String(now.getMonth() + 1).padStart(2, '0');
 	}
 
-	// Populate year dropdown from all data
-	if (filterYear) {
-		const allDates = [];
+	const refreshReportsYearOptions = () => {
+		if (!filterYear) return;
+		const previousYear = filterYear.value;
+		const transactionYears = [];
+		const nowYear = new Date().getFullYear();
+		const salesMonths = recoverSalesMonthsFromStorage();
 		const sd = getAllSalesData();
-		sd.invoices.forEach((i) => { const d = new Date(i.date); if (!isNaN(d)) allDates.push(d.getFullYear()); });
-		sd.salesOrders.forEach((o) => { const d = new Date(o.orderDate); if (!isNaN(d)) allDates.push(d.getFullYear()); });
+		sd.invoices.forEach((i) => { const d = new Date(i.date); if (!isNaN(d)) transactionYears.push(d.getFullYear()); });
+		sd.salesOrders.forEach((o) => { const d = new Date(o.orderDate); if (!isNaN(d)) transactionYears.push(d.getFullYear()); });
 		const ad = JSON.parse(localStorage.getItem('ww_accounting_data_v2') || '{"ledger":[]}');
-		ad.ledger.forEach((e) => { const d = new Date(e.date); if (!isNaN(d)) allDates.push(d.getFullYear()); });
+		(Array.isArray(ad.ledger) ? ad.ledger : []).forEach((e) => { const d = new Date(e.date); if (!isNaN(d)) transactionYears.push(d.getFullYear()); });
 		const bd = JSON.parse(localStorage.getItem('ww_production_batches') || '[]');
-		bd.forEach((b) => { const d = new Date(b.date); if (!isNaN(d)) allDates.push(d.getFullYear()); });
+		bd.forEach((b) => { const d = new Date(b.date); if (!isNaN(d)) transactionYears.push(d.getFullYear()); });
 		const pd = JSON.parse(localStorage.getItem('ww_purchase_data_v2') || '{"purchaseOrders":[]}');
-		(pd.purchaseOrders || []).forEach((po) => { const d = new Date(po.date); if (!isNaN(d)) allDates.push(d.getFullYear()); });
-		const years = [...new Set(allDates)].sort((a, b) => b - a);
+		(pd.purchaseOrders || []).forEach((po) => { const d = new Date(po.date); if (!isNaN(d)) transactionYears.push(d.getFullYear()); });
+		const years = window.WWSalesReporting
+			? window.WWSalesReporting.buildAvailableReportYears(nowYear, salesMonths, transactionYears)
+			: [...new Set([nowYear, ...transactionYears])].sort((a, b) => b - a);
 		if (years.length === 0) years.push(new Date().getFullYear());
 		filterYear.innerHTML = years.map((y) => `<option value="${y}">${y}</option>`).join('');
-	}
-
-	if (filterType) {
-		filterType.addEventListener('change', () => {
-			if (filterMonth) filterMonth.style.display = filterType.value === 'month' ? '' : 'none';
-			if (filterYear) filterYear.style.display = filterType.value === 'year' ? '' : 'none';
-		});
-	}
+		const previousYearNumber = Number(previousYear);
+		filterYear.value = String(years.includes(previousYearNumber)
+			? previousYearNumber
+			: (years.includes(nowYear) ? nowYear : years[0]));
+	};
+	refreshReportsYearOptions();
 
 	renderReportsData();
 
@@ -13957,6 +14427,7 @@ function initReportsPage() {
 		window.addEventListener('storage', (event) => {
 			const watchKeys = ['ww_accounting_data_v2', 'ww_production_batches', 'ww_purchase_data_v2', 'ww_raw_materials', 'ww_equipment', 'ww_cost_centre_budgets'];
 			if (watchKeys.includes(event.key) || (event.key && event.key.startsWith('ww_sales_'))) {
+				refreshReportsYearOptions();
 				renderReportsData();
 			}
 		});
@@ -13964,12 +14435,73 @@ function initReportsPage() {
 		for (const ch of channels) {
 			try {
 				const bc = new BroadcastChannel(ch);
-				bc.onmessage = () => renderReportsData();
+				bc.onmessage = () => {
+					refreshReportsYearOptions();
+					renderReportsData();
+				};
 			} catch (_e) { /* ignore */ }
 		}
 	}
-	document.addEventListener('ww-refresh-page', renderReportsData);
+	document.addEventListener('ww-refresh-page', () => {
+		refreshReportsYearOptions();
+		renderReportsData();
+	});
 }
+
+window.exportLedgerFinancialReport = function (reportType) {
+	const reports = window.__ledgerFinancialReports;
+	if (!reports) {
+		showToast('Ledger report data is not ready yet.', 'error');
+		return;
+	}
+	const quoteCsv = (value) => {
+		let text = String(value == null ? '' : value);
+		const numericCell = /^-?\d+(?:\.\d+)?$/.test(text);
+		if (!numericCell && /^[=+\-@\t\r]/.test(text)) text = `'${text}`;
+		return `"${text.replace(/"/g, '""')}"`;
+	};
+	let rows;
+	let fileName;
+	if (reportType === 'trial-balance') {
+		rows = [
+			['Account', 'Type', 'Debit balance (GHS)', 'Credit balance (GHS)'],
+			...reports.trialBalance.rows.map((row) => [row.account, row.type, row.debitBalance.toFixed(2), row.creditBalance.toFixed(2)]),
+			['Total', '', reports.trialBalance.totalDebits.toFixed(2), reports.trialBalance.totalCredits.toFixed(2)],
+		];
+		fileName = `trial-balance-${reports.asOfDate}.csv`;
+	} else if (reportType === 'financial-position') {
+		rows = [
+			['Section', 'Account', 'Amount (GHS)'],
+			...reports.positionRows.map((row) => [row.section, row.account, row.amount.toFixed(2)]),
+			['Difference (assets less liabilities and equity)', '', reports.position.difference.toFixed(2)],
+		];
+		fileName = `statement-of-financial-position-${reports.asOfDate}.csv`;
+	} else if (reportType === 'profit-or-loss') {
+		const statement = reports.ledgerProfitAndLoss;
+		rows = [
+			['Section', 'Account', 'Amount (GHS)'],
+			...statement.revenue.map((row) => ['Revenue', row.account, row.amount.toFixed(2)]),
+			['Total revenue', '', statement.totalRevenue.toFixed(2)],
+			...statement.expenses.map((row) => ['Expenses', row.account, (-row.amount).toFixed(2)]),
+			['Total expenses', '', (-statement.totalExpenses).toFixed(2)],
+			['Net profit / (loss)', '', statement.netProfit.toFixed(2)],
+		];
+		fileName = `ledger-profit-or-loss-${reports.profitLossStartDate || 'all'}-${reports.asOfDate}.csv`;
+	} else {
+		showToast('Unknown ledger report type.', 'error');
+		return;
+	}
+	const csv = rows.map((row) => row.map(quoteCsv).join(',')).join('\r\n');
+	const blob = new Blob([`\uFEFF${csv}`], { type: 'text/csv;charset=utf-8' });
+	const url = URL.createObjectURL(blob);
+	const link = document.createElement('a');
+	link.href = url;
+	link.download = fileName;
+	document.body.appendChild(link);
+	link.click();
+	link.remove();
+	window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+};
 
 window.exportReports = function () {
 	const main = document.querySelector('.ops-main');
@@ -14093,8 +14625,12 @@ window.applyReportsFilter = function () {
 	const filterType = document.getElementById('rep-filter-type');
 	const filterMonth = document.getElementById('rep-filter-month');
 	const filterYear = document.getElementById('rep-filter-year');
+	const monthLabel = document.getElementById('rep-filter-month-label');
+	const yearLabel = document.getElementById('rep-filter-year-label');
 	if (filterMonth) filterMonth.style.display = filterType && filterType.value === 'month' ? '' : 'none';
-	if (filterYear) filterYear.style.display = filterType && filterType.value === 'year' ? '' : 'none';
+	if (monthLabel) monthLabel.style.display = filterType && filterType.value === 'month' ? '' : 'none';
+	if (filterYear) filterYear.style.display = filterType && (filterType.value === 'year' || filterType.value === 'month') ? '' : 'none';
+	if (yearLabel) yearLabel.style.display = filterType && (filterType.value === 'year' || filterType.value === 'month') ? '' : 'none';
 	renderReportsData();
 };
 
@@ -14127,9 +14663,11 @@ function renderReportsData() {
 	const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 	if (filterType === 'month') {
-		const val = (document.getElementById('rep-filter-month') || {}).value || '';
-		if (val) {
-			const [y, m] = val.split('-').map(Number);
+		const monthValue = Number((document.getElementById('rep-filter-month') || {}).value);
+		const yearValue = Number((document.getElementById('rep-filter-year') || {}).value);
+		if (yearValue && monthValue >= 1 && monthValue <= 12) {
+			const y = yearValue;
+			const m = monthValue;
 			filterStart = new Date(y, m - 1, 1);
 			filterEnd = new Date(y, m, 0, 23, 59, 59, 999);
 			filterLabel = `${monthNames[m - 1]} ${y}`;
@@ -14159,8 +14697,34 @@ function renderReportsData() {
 	const equipment = JSON.parse(localStorage.getItem('ww_equipment') || '[]');
 	const finishedProducts = JSON.parse(localStorage.getItem('ww_finished_products') || '[]');
 
+	const salesMonthsForReports = recoverSalesMonthsFromStorage();
+	const invoiceBucketMonthById = new Map();
+	salesMonthsForReports.forEach((month) => {
+		const payload = getSalesMonthPayload(month);
+		(Array.isArray(payload && payload.invoices) ? payload.invoices : []).forEach((invoice) => {
+			const id = String(invoice && invoice.id || '').trim();
+			if (id && !invoiceBucketMonthById.has(id)) invoiceBucketMonthById.set(id, month);
+		});
+	});
+	const reportInvoiceMonth = (invoice) => {
+		if (window.WWSalesReporting && typeof window.WWSalesReporting.resolveInvoiceMonth === 'function') {
+			return window.WWSalesReporting.resolveInvoiceMonth(invoice, invoiceBucketMonthById.get(String(invoice && invoice.id || '').trim()));
+		}
+		const date = String(invoice && (invoice.date || invoice.orderDate) || '');
+		return /^\d{4}-\d{2}-\d{2}/.test(date) ? date.slice(0, 7) : '';
+	};
+
 	// Filter by date range
-	const invoices = salesData.invoices.filter((i) => inRange(i.date));
+	const invoices = salesData.invoices.filter((invoice) => {
+		if (!filterStart) return true;
+		const month = reportInvoiceMonth(invoice);
+		if (month) {
+			const startMonth = `${filterStart.getFullYear()}-${String(filterStart.getMonth() + 1).padStart(2, '0')}`;
+			const endMonth = `${filterEnd.getFullYear()}-${String(filterEnd.getMonth() + 1).padStart(2, '0')}`;
+			return month >= startMonth && month <= endMonth;
+		}
+		return inRange(invoice.date);
+	});
 	const orders = salesData.salesOrders.filter((o) => inRange(o.orderDate));
 	const ledger = accData.ledger.filter((e) => inRange(e.date));
 	const cashbook = accData.cashbook.filter((e) => inRange(e.date));
@@ -14175,16 +14739,7 @@ function renderReportsData() {
 			cost: Number(b.cost || 0) || 0,
 		})).filter((row) => Number.isFinite(row.dateMs) && row.qty > 0);
 
-	// For the invoice count KPI: when filtering by month also count bucket invoices
-	// with no date (they are invisible to inRange but do belong to the month bucket).
-	let filteredInvoiceCount = invoices.length;
-	if (filterType === 'month' && filterStart) {
-		const bucketKey = `${filterStart.getFullYear()}-${String(filterStart.getMonth() + 1).padStart(2, '0')}`;
-		const bucketPayload = getSalesMonthPayload(bucketKey);
-		const bucketInvs = Array.isArray(bucketPayload && bucketPayload.invoices) ? bucketPayload.invoices : [];
-		const dateFilteredIds = new Set(invoices.map((i) => String(i.id)));
-		filteredInvoiceCount += bucketInvs.filter((i) => i && i.id && !dateFilteredIds.has(String(i.id))).length;
-	}
+	const filteredInvoiceCount = invoices.length;
 
 	// ── Sales Trends: aggregate invoices by month (revenue + bags + promo, paid only) ──
 	const salesByMonth = {};
@@ -14195,9 +14750,8 @@ function renderReportsData() {
 	}
 	for (const inv of invoices) {
 		if (inv.status !== 'paid') continue;
-		const d = new Date(inv.date);
-		if (isNaN(d)) continue;
-		const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+		const key = reportInvoiceMonth(inv);
+		if (!/^\d{4}-\d{2}$/.test(key)) continue;
 		if (!salesByMonth[key]) salesByMonth[key] = { sales: 0, units: 0, promo: 0 };
 		salesByMonth[key].sales += Number(inv.amount) || 0;
 		salesByMonth[key].units += Number(inv.items && inv.items[0] ? inv.items[0].qty : 0) || 0;
@@ -14685,23 +15239,12 @@ function renderReportsData() {
 	const totalInvoicesAllTime = getAllSalesData().invoices.length;
 
 	// ── Market Growth Rate KPI (filter-aware) ──
-	const mgMonthly = (() => {
-		const byMonth = {};
-		for (const month of recoverSalesMonthsFromStorage()) {
-			if (/^\d{4}-\d{2}$/.test(month)) byMonth[month] = byMonth[month] || 0;
-		}
-		for (const inv of getAllSalesData().invoices) {
-			if (inv.status !== 'paid') continue;
-			const d = new Date(inv.date);
-			if (isNaN(d)) continue;
-			const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
-			byMonth[key] = (byMonth[key] || 0) + (Number(inv.amount) || 0);
-		}
-		return Object.keys(byMonth).sort().map((key) => {
-			const [year, month] = key.split('-');
-			return { key, year: Number(year), month: Number(month), value: byMonth[key] };
-		});
-	})();
+	const mgMonthly = window.WWSalesReporting
+		? window.WWSalesReporting.buildMonthlyPaidRevenue(salesMonthsForReports.map((month) => {
+			const payload = getSalesMonthPayload(month);
+			return { month, invoices: Array.isArray(payload && payload.invoices) ? payload.invoices : [] };
+		}))
+		: [];
 	let mgGrowth = null;
 	let mgMeta = '';
 	if (filterType === 'month' && filterStart) {
@@ -14713,14 +15256,18 @@ function renderReportsData() {
 		const curRev = mgMonthly.find((r) => r.key === curKey)?.value || 0;
 		const prevRev = mgMonthly.find((r) => r.key === prevKey)?.value || 0;
 		if (prevRev > 0 && curRev > 0) { mgGrowth = ((curRev - prevRev) / prevRev) * 100; mgMeta = `${filterLabel} vs ${monthNames[prevDate.getMonth()]} ${prevDate.getFullYear()}`; }
-		else { mgMeta = prevRev === 0 && curRev === 0 ? 'No data for period' : 'No prior month to compare'; }
+		else if (curRev <= 0 && prevRev <= 0) { mgMeta = `No paid sales in ${filterLabel} or the prior month`; }
+		else if (curRev <= 0) { mgMeta = `No paid sales in ${filterLabel}`; }
+		else { mgMeta = 'No prior-month sales to compare'; }
 	} else if (filterType === 'year' && filterStart) {
 		const year = filterStart.getFullYear();
 		const byYear = mgMonthly.reduce((acc, r) => { acc[r.year] = (acc[r.year] || 0) + r.value; return acc; }, {});
 		const curRev = byYear[year] || 0;
 		const prevRev = byYear[year - 1] || 0;
 		if (prevRev > 0 && curRev > 0) { mgGrowth = ((curRev - prevRev) / prevRev) * 100; mgMeta = `${year} vs ${year - 1}`; }
-		else { mgMeta = prevRev === 0 && curRev === 0 ? 'No data for period' : `No ${year - 1} data to compare`; }
+		else if (curRev <= 0 && prevRev <= 0) { mgMeta = `No paid sales in ${year} or ${year - 1}`; }
+		else if (curRev <= 0) { mgMeta = `No paid sales in ${year}`; }
+		else { mgMeta = `No ${year - 1} sales to compare`; }
 	} else {
 		if (mgMonthly.length >= 2) {
 			const current = mgMonthly[mgMonthly.length - 1];
@@ -14743,7 +15290,7 @@ function renderReportsData() {
 		{ icon: '<i class="fa-solid fa-gift"></i>', label: 'Promo Expense (' + filterLabel + ')', value: formatCurrency(promoExpense), meta: promoExpense > 0 ? 'Free/discounted bags — marketing cost' : 'No promo this period', color: 'red' },
 		{ icon: '<i class="fa-solid fa-chart-line"></i>', label: 'Forecast', value: formatCurrency(projected), meta: salesTrends.length >= 2 ? 'Trend-based projection' : 'Need more months', color: 'green' },
 		{ icon: '<i class="fa-solid fa-coins"></i>', label: 'Net Profit', value: formatCurrency(netProfit), meta: 'Revenue − COGS − Expenses − Promo', color: 'yellow' },
-		{ icon: '<i class="fa-solid fa-chart-line"></i>', label: 'Market Growth Rate', value: mgLabel, meta: mgMeta, color: mgColor },
+		{ icon: '<i class="fa-solid fa-chart-line"></i>', label: filterType === 'month' ? 'Monthly Growth Rate' : (filterType === 'year' ? 'Annual Growth Rate' : 'Latest Monthly Growth Rate'), value: mgLabel, meta: mgMeta, color: mgColor },
 		{ icon: '<i class="fa-solid fa-file-invoice"></i>', label: filterType === 'all' ? 'Total Invoices (All Time)' : `Total Invoices (${filterLabel})`, value: filterType === 'all' ? totalInvoicesAllTime.toLocaleString() : filteredInvoiceCount.toLocaleString(), meta: filterType === 'all' ? `${totalInvoicesAllTime} invoices overall` : `${filteredInvoiceCount} invoices in ${filterLabel}`, color: 'purple' },
 		{ icon: '<i class="fa-solid fa-industry"></i>', label: 'Ops Health', value: `${opsHealth}%`, meta: totalEquip > 0 ? `${operationalEquip}/${totalEquip} equipment up` : 'No equipment tracked', color: '' },
 	];
@@ -14967,6 +15514,91 @@ function renderReportsData() {
 			}).join('');
 		} else {
 			plBody.innerHTML = `<tr><td colspan="2" style="color:#64748b;text-align:center;padding:20px">No accounting data for ${filterLabel}.</td></tr>`;
+		}
+	}
+
+	// ── Ledger-based financial statements ──
+	const reportEndDate = filterEnd
+		? `${filterEnd.getFullYear()}-${String(filterEnd.getMonth() + 1).padStart(2, '0')}-${String(filterEnd.getDate()).padStart(2, '0')}`
+		: getTodayDateStr();
+	const reportBuilder = window.WWAccountingReports;
+	const trialBalanceStatus = document.getElementById('ledger-trial-balance-status');
+	const trialBalanceBody = document.getElementById('ledger-trial-balance-tbody');
+	const positionStatus = document.getElementById('ledger-position-status');
+	const positionBody = document.getElementById('ledger-position-tbody');
+	const profitLossBody = document.getElementById('ledger-profit-loss-tbody');
+	if (trialBalanceBody && positionBody) {
+		if (!reportBuilder || typeof reportBuilder.buildTrialBalance !== 'function' || typeof reportBuilder.buildLedgerProfitAndLoss !== 'function') {
+			trialBalanceBody.innerHTML = '<tr><td colspan="4">Ledger reports could not be loaded. Refresh the page and try again.</td></tr>';
+			positionBody.innerHTML = '<tr><td colspan="3">Ledger reports could not be loaded. Refresh the page and try again.</td></tr>';
+			if (profitLossBody) profitLossBody.innerHTML = '<tr><td colspan="3">Ledger reports could not be loaded. Refresh the page and try again.</td></tr>';
+		} else {
+			const trialBalance = reportBuilder.buildTrialBalance(accData.ledger, reportEndDate);
+			const position = reportBuilder.buildStatementOfFinancialPosition(accData.ledger, reportEndDate);
+			const reportStartDate = filterStart
+				? `${filterStart.getFullYear()}-${String(filterStart.getMonth() + 1).padStart(2, '0')}-${String(filterStart.getDate()).padStart(2, '0')}`
+				: null;
+			const ledgerProfitAndLoss = reportBuilder.buildLedgerProfitAndLoss(accData.ledger, reportStartDate, reportEndDate);
+			const trialRows = trialBalance.rows.map((row) =>
+				`<tr><td>${escapeHtml(row.account)}</td><td>${escapeHtml(row.type)}</td><td>${formatCurrency(row.debitBalance)}</td><td>${formatCurrency(row.creditBalance)}</td></tr>`
+			);
+			trialBalanceBody.innerHTML = trialRows.length
+				? trialRows.join('')
+				: '<tr><td colspan="4" style="color:#64748b;text-align:center;padding:20px">No ledger entries through the selected period end.</td></tr>';
+			const debitTotal = document.getElementById('ledger-trial-balance-debits');
+			const creditTotal = document.getElementById('ledger-trial-balance-credits');
+			if (debitTotal) debitTotal.textContent = formatCurrency(trialBalance.totalDebits);
+			if (creditTotal) creditTotal.textContent = formatCurrency(trialBalance.totalCredits);
+			if (trialBalanceStatus) {
+				trialBalanceStatus.textContent = trialBalance.balanced
+					? `Balanced through ${reportEndDate}`
+					: `Out of balance by ${formatCurrency(trialBalance.difference)}`;
+				trialBalanceStatus.className = `badge ${trialBalance.balanced ? 'badge-green' : 'badge-red'}`;
+			}
+
+			const positionRows = [];
+			position.assets.forEach((row) => positionRows.push({ section: 'Assets', account: row.account, amount: row.amount }));
+			positionRows.push({ section: 'Total assets', account: '', amount: position.totalAssets, total: true });
+			position.liabilities.forEach((row) => positionRows.push({ section: 'Liabilities', account: row.account, amount: row.amount }));
+			positionRows.push({ section: 'Total liabilities', account: '', amount: position.totalLiabilities, total: true });
+			position.equity.forEach((row) => positionRows.push({ section: 'Equity', account: row.account, amount: row.amount }));
+			positionRows.push({ section: 'Accumulated earnings from ledger', account: '', amount: position.accumulatedEarnings });
+			positionRows.push({ section: 'Total equity', account: '', amount: position.totalEquity, total: true });
+			positionRows.push({ section: 'Liabilities and equity', account: '', amount: position.totalLiabilities + position.totalEquity, total: true });
+			positionBody.innerHTML = positionRows.map((row) =>
+				`<tr${row.total ? ' style="font-weight:700"' : ''}><td>${escapeHtml(row.section)}</td><td>${escapeHtml(row.account)}</td><td>${formatCurrency(row.amount)}</td></tr>`
+			).join('');
+			if (positionStatus) {
+				const balanced = Math.abs(position.difference) < 0.005;
+				positionStatus.textContent = balanced
+					? `Balances through ${reportEndDate}`
+					: `Difference: ${formatCurrency(position.difference)}`;
+				positionStatus.className = `badge ${balanced ? 'badge-green' : 'badge-red'}`;
+			}
+			const profitLossPeriod = document.getElementById('ledger-profit-loss-period');
+			if (profitLossPeriod) profitLossPeriod.textContent = reportStartDate
+				? `${reportStartDate} through ${reportEndDate}`
+				: `All ledger history through ${reportEndDate}`;
+			if (profitLossBody) {
+				const profitLossRows = [
+					...ledgerProfitAndLoss.revenue.map((row) => ({ section: 'Revenue', account: row.account, amount: row.amount })),
+					{ section: 'Total revenue', account: '', amount: ledgerProfitAndLoss.totalRevenue, total: true },
+					...ledgerProfitAndLoss.expenses.map((row) => ({ section: 'Expenses', account: row.account, amount: -row.amount })),
+					{ section: 'Total expenses', account: '', amount: -ledgerProfitAndLoss.totalExpenses, total: true },
+					{ section: 'Net profit / (loss)', account: '', amount: ledgerProfitAndLoss.netProfit, total: true },
+				];
+				profitLossBody.innerHTML = profitLossRows.map((row) =>
+					`<tr${row.total ? ' style="font-weight:700"' : ''}><td>${escapeHtml(row.section)}</td><td>${escapeHtml(row.account)}</td><td>${formatCurrency(row.amount)}</td></tr>`
+				).join('');
+			}
+			window.__ledgerFinancialReports = {
+				asOfDate: reportEndDate,
+				trialBalance,
+				position,
+				positionRows,
+				ledgerProfitAndLoss,
+				profitLossStartDate: reportStartDate,
+			};
 		}
 	}
 
@@ -15355,6 +15987,7 @@ document.addEventListener('DOMContentLoaded', async () => {
 		return;
 	}
 	if (authenticated) initOpsSessionTimeout();
+	if (authenticated) loadSystemGuide();
 
 	// ── Phase 1: render immediately from localStorage — zero network wait ──
 	initDashboardPage();

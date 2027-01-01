@@ -7,7 +7,7 @@
     "start": "node server.js",
     "dev": "node server.js",
     "seed": "node -e \"require('./server/db').connectDB().then(() => process.exit(0))\"",
-    "test": "echo \"No tests configured\""
+    "test": "node server/ledger-controls.test.js && node server/p1-controls.test.js && node server/quarterly-reports/folders.test.js && node server/quarterly-reports/automatic.test.js && node src/accounting-reports.test.js && node server/accounting-reconciliations.test.js && node src/sales-reporting.test.js && node src/system-guide.test.js"
   },
   "keywords": [],
   "author": "",
